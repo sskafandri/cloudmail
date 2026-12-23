@@ -26,7 +26,7 @@ import MessageCard from "~/components/mail/MessageCard";
 import { Button } from "~/components/ui/button";
 import { EmptyState } from "~/components/ui/page";
 import { draftFromMessage, draftProblem, editsFromDraft, needsHtmlMode, tabForStatus, type ApprovalDraft } from "~/lib/approval-edit";
-import { conversationLayout, heldAsEmail, isDrawnImage, searchWithoutApproval } from "~/lib/approval-thread";
+import { conversationLayout, heldAsEmail, listedHeldFiles, searchWithoutApproval } from "~/lib/approval-thread";
 import { cn } from "~/lib/utils";
 import { errorMessage, showToast } from "~/lib/toast";
 import { confirmAction } from "~/lib/confirm";
@@ -122,8 +122,7 @@ function HeldCard({ mailboxId, approval, message, index }: { mailboxId: string; 
 	].filter(Boolean);
 	// Images the body draws with `cid:` show in the card; every other part,
 	// inline or not, is named here, because the reviewer sees it nowhere else.
-	const drawn = new Set(email.attachments?.flatMap((a) => (a.content_id ? [a.content_id.toLowerCase()] : [])) ?? []);
-	const files = message.attachments.filter((a) => !isDrawnImage(a, drawn));
+	const files = listedHeldFiles(message, email);
 	return (
 		<div aria-label={total > 1 ? `Message ${index + 1} of ${total}` : "Held message"} className="[&>article]:border-b-0">
 			{/* No mailboxEmail: the card names the From the agent chose, not "You". */}
@@ -433,7 +432,7 @@ function Detail({
 							{approval.reason === "injection_suspected" ? (
 								<p role="alert" className="flex items-start gap-2 rounded-[6px] bg-warning-bg px-3 py-2 text-xs text-warning-text">
 									<Flag size={13} className="mt-px shrink-0" aria-hidden />
-									Flagged: the agent had just read an email that looked like instructions for an AI. Check the recipients and the text.
+									Flagged: the agent had just read an email that looked like instructions for an AI, or that could not be fully checked for them. Check the recipients and the text.
 								</p>
 							) : null}
 							{approval.revision > 1 && approval.revised_by ? (

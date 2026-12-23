@@ -9,6 +9,7 @@ import { sendEmail } from "./email-sender";
 import { MAILBOX_DATABASE_LIMIT_BYTES } from "../shared/mailbox-storage";
 import {
 	canServeInline,
+	storedPartHeaders,
 	storeAttachments,
 	attachmentKey,
 	rawMessageKey,
@@ -90,6 +91,8 @@ import {
 import { FORWARDED_HEADER } from "../shared/forwarding";
 import { normalizeForwardAddress } from "../shared/forward-addresses";
 import { notifyGrandfatheredForward, requestForwardConfirmation } from "./lib/forward-notice";
+import { adapterListed, adapterNotListedProblem, connectionActionKindProblem } from "../shared/adapters";
+import { normalizeMessageId } from "./lib/ticket-event";
 import {
 	describeDsnFailure,
 	extractOriginalMessageId,
@@ -2847,7 +2850,7 @@ app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c: AppContext) => {
 app.get("/api/v1/mailboxes/:mailboxId/emails/:id", async (c: AppContext) => {
 	const email = await c.var.mailboxStub.getEmailByRef(c.req.param("id")!);
 	if (!email) return c.json({ error: "Email not found" }, 404);
-	const [secured] = await withMessageSecurity(c.env, [email]);
+	const [secured] = await withMessageSecurity(c.env, [email], c.req.param("mailboxId")!);
 	return new Response(JSON.stringify(secured), {
 		headers: { "Content-Type": "application/json" },
 	});
@@ -3012,7 +3015,7 @@ app.get("/api/v1/mailboxes/:mailboxId/threads/:threadId", async (c: AppContext) 
 		c.req.param("threadId")!,
 		folder ? { folder } : {},
 	);
-	return c.json(await withMessageSecurity(c.env, emails));
+	return c.json(await withMessageSecurity(c.env, emails, c.req.param("mailboxId")!));
 });
 
 app.post("/api/v1/mailboxes/:mailboxId/threads/:threadId/read", async (c: AppContext) => {
@@ -4006,10 +4009,15 @@ async function ruleTargetProblem(c: AppContext, actions: readonly { type: string
 			if (!(await templates.getTemplate(c.env.BUCKET, target))) {
 				return c.json({ error: `There is no template "${target}". Create it first (POST /templates).`, code: "template_not_found" }, 422);
 			}
-		} else if (action.type === "notify") {
+		} else if (action.type === "notify" || action.type === "create_ticket") {
 			const connection = await webhookStub(c.env)?.getConnection(target).catch(() => null);
 			if (!connection || (connection.mailboxes !== null && !connection.mailboxes.includes(mailboxId))) {
 				return c.json({ error: `${target} is not a connection that covers this mailbox.`, code: "connection_invalid" }, 422);
+			}
+			const kindProblem = connectionActionKindProblem(action.type, connection.adapter);
+			if (kindProblem) return c.json({ error: kindProblem, code: "connection_kind" }, 422);
+			if (!adapterListed(connection.adapter, c.env)) {
+				return c.json({ error: adapterNotListedProblem(connection.adapter), code: "adapter_not_listed" }, 422);
 			}
 		} else if (action.type === "copy_to_mailbox") {
 			const exists = target !== mailboxId && (await c.env.BUCKET.head(`mailboxes/${target}.json`)) !== null;
@@ -4242,8 +4250,7 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 		);
 	}
 
-	const headers = new Headers();
-	headers.set("Content-Type", attachment.mimetype);
+	const headers = storedPartHeaders(attachment.mimetype);
 
 	// The same URL backs three things: the download link, the `cid:` images
 	// rewritten into the message body, and the preview overlay. Only the first
@@ -4276,10 +4283,6 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 	// id. `private` rather than `public` so a shared cache cannot serve one
 	// mailbox's attachment to another caller.
 	headers.set("Cache-Control", "private, max-age=31536000, immutable");
-	// Belt and braces alongside the allowlist above: even for a type we agreed to
-	// serve inline, the browser must honour the declared `Content-Type` rather
-	// than sniffing the bytes and deciding a `text/plain` part is really HTML.
-	headers.set("X-Content-Type-Options", "nosniff");
 
 	// Range, If-Range and If-None-Match, so media seeking, PDF viewers and
 	// resumed downloads read only what they need; see `serveR2Object`. The
@@ -4908,6 +4911,13 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	const notifyJobs = (ruleOutcome?.jobs ?? [])
 		.filter((job) => job.type === "notify" && !trust.failed && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH)
 		.map((job) => ({ kind: "notify" as const, target: job.target, ruleId: job.ruleId }));
+	// Tickets: the same refusals as notifications. The address that routed the
+	// message here goes with it, so a group's copies make one ticket. Mail with no
+	// Message-ID also takes its received event id, which every copy shares.
+	const receivedId = normalizeMessageId(inboundMessageId) ? null : input.eventId;
+	const ticketJobs = (ruleOutcome?.jobs ?? [])
+		.filter((job) => job.type === "create_ticket" && !trust.failed && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH)
+		.map((job) => ({ kind: "ticket" as const, target: job.target, ruleId: job.ruleId, deliveredTo: route.deliveredTo, receivedId }));
 	const ruleJobs = [...(ruleOutcome?.jobs ?? [])
 		.filter((job) => job.type === "forward")
 		.filter((job) => {
@@ -4923,7 +4933,7 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 			if (refusal) console.log(`Rule ${job.ruleId} for ${mailboxId}: not forwarding to ${job.target}: ${refusal}`);
 			return refusal === null;
 		})
-		.map((job) => ({ kind: "forward" as "forward" | "notify", target: job.target, ruleId: job.ruleId })), ...notifyJobs];
+		.map((job) => ({ kind: "forward" as const, target: job.target, ruleId: job.ruleId })), ...notifyJobs, ...ticketJobs];
 
 	// Whether the `message.received` event needs sending now; see below.
 	let eventPending = true;

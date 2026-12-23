@@ -391,9 +391,14 @@ describe("approvals routes", () => {
 		const one = (await (await h.request(`${BASE}/${id}`, { cookie })).json()) as { approval: { messages: { attachments: { sig?: string }[] }[] } };
 		expect(one.approval.messages[0]!.attachments[0]!.sig).toMatch(/^\d+\./);
 
-		// No cookie, as from the sandboxed frame.
+		// The cross-mailbox list uses the same per-mailbox signing context.
+		const across = (await (await h.request("/api/v1/approvals", { cookie })).json()) as typeof list;
+		const fromAcross = across.approvals.find((a) => a.id === id)!.messages[0]!.attachments[0]!.sig!;
+
+		// Exercise the cross-mailbox URL without a cookie. Two valid reads need
+		// not issue identical signatures if their expiry windows differ.
 		const mb = encodeURIComponent(SUPPORT.toLowerCase());
-		const signed = await h.request(`/held/${mb}/${id}/0/0?sig=${encodeURIComponent(sig)}`);
+		const signed = await h.request(`/held/${mb}/${id}/0/0?sig=${encodeURIComponent(fromAcross)}`);
 		expect(signed.status).toBe(200);
 		expect(signed.headers.get("content-type")).toBe("image/png");
 		expect(signed.headers.get("content-disposition")).toBe("inline");
@@ -407,9 +412,50 @@ describe("approvals routes", () => {
 		// The API route still wants a session or token.
 		expect((await h.request(`${BASE}/${id}/messages/0/attachments/0`)).status).toBe(401);
 
+		// Invalid percent escapes are a missing resource, not a server error.
+		expect((await h.request(`/held/bad%/${id}/0/0?sig=invalid`)).status).toBe(404);
+
 		// Once rejected, the signed URL stops working too.
 		expect((await h.request(`${BASE}/${id}/reject`, post({}, { cookie }))).status).toBe(200);
+		const history = (await (await h.request("/api/v1/approvals?status=rejected", { cookie })).json()) as typeof list;
+		expect(history.approvals.find((a) => a.id === id)!.messages[0]!.attachments[0]).not.toHaveProperty("sig");
 		expect((await h.request(`/held/${mb}/${id}/0/0?sig=${encodeURIComponent(sig)}`)).status).toBe(404);
+	});
+
+	it("a held image loads on a deployment with no IMAGE_PROXY_SECRET, signed with the generated key", async () => {
+		const h = build();
+		delete (h.env as { IMAGE_PROXY_SECRET?: string }).IMAGE_PROXY_SECRET;
+		const cookie = await setupOwner(h);
+		const hermes = await token(h, cookie, "hermes-img", ["mail:read", "mail:send"]);
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+		const res = await h.request(EMAILS, post({
+			...message,
+			html: '<img src="cid:chart@x">',
+			attachments: [{ filename: "chart.png", type: "image/png", disposition: "inline", contentId: "chart@x", content: png.toString("base64") }],
+		}, { bearer: hermes.secret }));
+		const { approval_id: id } = (await res.json()) as { approval_id: string };
+		const one = (await (await h.request(`${BASE}/${id}`, { cookie })).json()) as { approval: { messages: { attachments: { sig?: string }[] }[] } };
+		const sig = one.approval.messages[0]!.attachments[0]!.sig!;
+		const path = `/held/${encodeURIComponent(SUPPORT)}/${id}/0/0`;
+		const image = await h.request(`${path}?sig=${encodeURIComponent(sig)}`);
+		expect(image.status).toBe(200);
+		expect(Buffer.from(await image.arrayBuffer()).equals(png)).toBe(true);
+		// The generated key is kept, so a signature from before still works; a key set later replaces it.
+		expect((await h.request(`${path}?sig=${encodeURIComponent(sig)}`)).status).toBe(200);
+		(h.env as { IMAGE_PROXY_SECRET?: string }).IMAGE_PROXY_SECRET = "set-later";
+		expect((await h.request(`${path}?sig=${encodeURIComponent(sig)}`)).status).toBe(404);
+	});
+
+	it("a rule cannot be pointed at a connection whose preview adapter is switched off", async () => {
+		const h = build();
+		const cookie = await setupOwner(h);
+		const id = `con_${"a".repeat(24)}`;
+		const connection = { id, adapter: "linear", mailboxes: null, options: {} };
+		Object.assign(h.env, { WEBHOOKS: { idFromName: (n: string) => n, get: () => ({ getConnection: async () => connection }) } });
+		const rule = { name: "Support", conditions: [{ field: "subject", operator: "contains", value: "order" }], actions: [{ type: "create_ticket", value: id }] };
+		const res = await h.request(`/api/v1/mailboxes/${encodeURIComponent(SUPPORT)}/rules`, post(rule, { cookie }));
+		expect(res.status).toBe(422);
+		expect(await res.json()).toMatchObject({ code: "adapter_not_listed", error: expect.stringContaining("Linear") });
 	});
 
 	it("lists, counts, previews the stored message, approves exactly once and rejects", async () => {

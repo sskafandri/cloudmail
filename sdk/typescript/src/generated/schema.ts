@@ -252,7 +252,7 @@ export interface paths {
         head?: never;
         /**
          * Pick models per role, activate a gateway, fallback and embeddings (admin, signed-in person)
-         * @description With a gateway active every role runs on it, except the prompt-injection scanner (always Workers AI) and embeddings when set to `workers-ai`. A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
+         * @description With a gateway active every role runs on it, except the ones kept on Workers AI: embeddings (`embeddings: "workers-ai"`) and the prompt-injection check (`injectionScanner: "workers-ai"`). A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
          */
         patch: operations["updateAiRouting"];
         trace?: never;
@@ -292,7 +292,7 @@ export interface paths {
         head?: never;
         /**
          * Pick the Workers AI model per role (admin, signed-in person)
-         * @description `models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. The prompt-injection scanner can't be changed. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). `SUMMARY_MODEL` applies only while summaries have no pick here. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
+         * @description `models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. The prompt-injection scanner's default is made for that check; another text model finds less. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). `SUMMARY_MODEL` applies only while summaries have no pick here. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
          */
         patch: operations["updateWorkersAiRouting"];
         trace?: never;
@@ -3665,8 +3665,8 @@ export interface paths {
         get: operations["listConnections"];
         put?: never;
         /**
-         * Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic) for some mailboxes
-         * @description `secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.
+         * Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic, a GitHub repository's issues) for some mailboxes
+         * @description `secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic); GitHub Issues, a fine-grained access token with Issues read and write on one repository, with `options.repo`. It is stored encrypted and never returned. A rule's `notify` action (or `create_ticket`, for a ticket connection) then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.
          */
         post: operations["createConnection"];
         delete?: never;
@@ -3723,7 +3723,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Send a sample notification now */
+        /**
+         * Send a sample notification now
+         * @description For a ticket connection, a read-only check of the credential and the repository or team instead: no ticket is opened.
+         */
         post: operations["testConnection"];
         delete?: never;
         options?: never;
@@ -3759,6 +3762,46 @@ export interface paths {
         put?: never;
         /** Send one notification again now */
         post: operations["retryConnectionDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/tickets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Recent tickets a ticket connection opened, newest first
+         * @description One ticket per conversation; replies to it are added as comments. Only tickets for mailboxes the connection covers now.
+         */
+        get: operations["listConnectionTickets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/tickets/{ticketId}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Try a failed ticket again now
+         * @description A ticket whose create may have reached the service is looked for first. The exception: when `lastError` says CloudMail cannot check for a duplicate, look in the repository before retrying, because that retry opens a new issue. For a linked ticket, its failed replies are sent again.
+         */
+        post: operations["retryConnectionTicket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4770,6 +4813,8 @@ export interface components {
             disposition?: string;
             /** @description Refused at delivery; no blob stored. */
             blocked?: boolean | number;
+            /** @description Only for an image the body shows with `cid:`: a signed path that serves it without a session, for the web app's sandboxed message frame. Expires within two days. */
+            url?: string;
         };
         AttachmentPayload: {
             /** @description Base64 file contents. */
@@ -5580,8 +5625,8 @@ export interface components {
         };
         RuleAction: {
             /** @enum {string} */
-            type: "move_to_folder" | "archive" | "apply_label" | "mark_read" | "star" | "trash" | "mark_spam" | "mute_thread" | "set_priority" | "skip_auto_draft" | "forward" | "copy_to_mailbox" | "reply_with_template" | "notify";
-            /** @description Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. */
+            type: "move_to_folder" | "archive" | "apply_label" | "mark_read" | "star" | "trash" | "mark_spam" | "mute_thread" | "set_priority" | "skip_auto_draft" | "forward" | "copy_to_mailbox" | "reply_with_template" | "notify" | "create_ticket";
+            /** @description Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. `notify` and `create_ticket` take a connection id (`con_…`) that covers this mailbox: a chat connection for `notify`, a ticket connection (GitHub Issues) for `create_ticket`. `create_ticket` opens one ticket per conversation and adds replies as comments; it is for `received` and `reply_received` rules only, and it never acts on automated mail, list mail or mail from ticket systems (github.com, linear.app, atlassian.net, zendesk.com), whatever the rule's `unless` conditions say. */
             value?: string;
         };
         Rule: {
@@ -5659,8 +5704,13 @@ export interface components {
             at: string;
         };
         Adapter: {
-            /** @enum {string} */
-            type: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+            /** @description The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers. */
+            type: string;
+            /**
+             * @description `notify` posts a message (rule action `notify`); `ticket` opens a ticket per conversation (rule action `create_ticket`).
+             * @enum {string}
+             */
+            kind: "notify" | "ticket";
             label: string;
             description: string;
             /** @description What the credential is. */
@@ -5669,13 +5719,24 @@ export interface components {
             secretHelp: string;
             /** @description Telegram: a chat must be paired (POST /connections/{id}/pair) before anything is sent. */
             needsPairing?: boolean;
+            /** @description Settings a connection needs beside the credential, sent in `options` (GitHub Issues: `repo`). */
+            optionFields?: {
+                /** @enum {string} */
+                key: "repo" | "teamId";
+                label: string;
+                help: string;
+                placeholder: string;
+                required: boolean;
+            }[];
+            /** @description Built but not offered yet; listed only when the deployment turns it on. */
+            preview?: boolean;
             installed: boolean;
         };
         Connection: {
             /** @description `con_` and 24 hex characters. */
             id: string;
-            /** @enum {string} */
-            adapter: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+            /** @description The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers. */
+            adapter: string;
             name: string;
             mailboxes: string[] | null;
             /** @enum {string} */
@@ -5693,6 +5754,34 @@ export interface components {
             chatId?: string;
             /** @description Telegram: the chat's name when it was paired. */
             chatName?: string;
+            /** @description GitHub Issues: the repository issues go to, `owner/name`. Required for GitHub Issues. */
+            repo?: string;
+            /** @description A team's id (a UUID), for adapters that need one. */
+            teamId?: string;
+        };
+        Ticket: {
+            /** @description `tkt_` and 20 hex characters. */
+            id: string;
+            /**
+             * @description `pending`: waiting to be created; `creating`: a create was sent; `searching`: looking for an issue a create may have made, before creating again; `linked`: the issue exists; `failed`: given up (retry it).
+             * @enum {string}
+             */
+            state: "pending" | "searching" | "creating" | "linked" | "failed";
+            /** @description The issue's key, such as `#12`. */
+            remoteKey: string | null;
+            url: string | null;
+            subject: string;
+            mailbox: string;
+            /** @description The address the conversation was delivered to. Replies to it are kept apart per address. */
+            deliveredTo: string;
+            lastError: string | null;
+            comments: {
+                sent: number;
+                pending: number;
+                failed: number;
+            };
+            createdAt: string;
+            updatedAt: string;
         };
         TelegramChat: {
             id: string;
@@ -6066,6 +6155,11 @@ export interface components {
             disabledRoles: string[];
             /** @enum {string} */
             embeddingsMode: "gateway" | "workers-ai" | "off";
+            /**
+             * @description Where the prompt-injection check runs while a gateway is active.
+             * @enum {string}
+             */
+            injectionScanner: "gateway" | "workers-ai";
         };
         AiRoleProblem: {
             /** @enum {string} */
@@ -6115,7 +6209,7 @@ export interface components {
                  * @enum {string}
                  */
                 source: "admin" | "env" | "default";
-                /** @description The prompt-injection scanner: never changeable. */
+                /** @description Shown, but not changeable. No role is locked today. */
                 locked: boolean;
             }[];
             /** @description Model id → what Test found. */
@@ -7297,6 +7391,11 @@ export interface operations {
                     fallbackToWorkersAi?: boolean;
                     /** @enum {string} */
                     embeddings?: "gateway" | "workers-ai" | "off";
+                    /**
+                     * @description `workers-ai` keeps the prompt-injection check on Workers AI while a gateway is active.
+                     * @enum {string}
+                     */
+                    injectionScanner?: "gateway" | "workers-ai";
                 };
             };
         };
@@ -15535,7 +15634,7 @@ export interface operations {
     listConnections: {
         parameters: {
             query?: {
-                adapter?: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+                adapter?: string;
                 /** @description Only connections that cover this mailbox. */
                 mailbox?: string;
             };
@@ -15568,8 +15667,8 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @enum {string} */
-                    adapter: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+                    /** @description The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers. */
+                    adapter: string;
                     name: string;
                     mailboxes: string[] | null;
                     secret: string;
@@ -15744,6 +15843,8 @@ export interface operations {
                         ok: boolean;
                         status: number | null;
                         error: string | null;
+                        /** @description Ticket connections: what the check found. */
+                        detail?: string;
                     };
                 };
             };
@@ -15808,6 +15909,66 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    listConnectionTickets: {
+        parameters: {
+            query?: {
+                /** @description Default 50. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Ticket"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    retryConnectionTicket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+                /** @description ticketId */
+                ticketId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Ticket"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Unprocessable"];
         };
     };
     adoptConnection: {

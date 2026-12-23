@@ -39,7 +39,7 @@ import { trackingBaseUrlFromRequest } from "../lib/tracking-send";
 import { approvalBase } from "../lib/approval-link";
 import { MARKDOWN_MAX_CHARS } from "../../shared/markdown-email";
 import { isBlockedAttachment } from "../../shared/attachment-types";
-import { canServeInline } from "../lib/attachments";
+import { canServeInline, storedPartHeaders } from "../lib/attachments";
 import { serveR2Object } from "../lib/r2-download";
 import { getImageProxySecret } from "../lib/image-proxy";
 import { signHeldAttachment } from "../../shared/held-attachment";
@@ -123,9 +123,9 @@ async function linkBase(c: AppContext): Promise<string> {
 	return approvalBase(c.env, trackingBaseUrlFromRequest(c.req.url));
 }
 
-async function presentContext(c: AppContext, rows: ApprovalRecord[], mailboxId: string = mailboxOf(c)): Promise<PresentContext> {
+async function presentContext(c: AppContext, rows: ApprovalRecord[], mailboxId: string = mailboxOf(c), base?: string): Promise<PresentContext> {
 	const mailbox = mailboxId.toLowerCase();
-	const ctx: PresentContext = { mailbox, base: await linkBase(c) };
+	const ctx: PresentContext = { mailbox, base: base ?? await linkBase(c) };
 	// Frame image loads carry no session cookie, so each held part the page can
 	// draw gets a signature (shared/held-attachment.ts). Only for rows that can
 	// still serve their parts.
@@ -397,8 +397,7 @@ export async function serveHeldPart(
 	if (isBlockedAttachment(part.filename)) {
 		return json({ error: "This attachment was blocked because its file type can run code on your computer.", blocked: true }, 403);
 	}
-	const headers = new Headers();
-	headers.set("Content-Type", part.type || "application/octet-stream");
+	const headers = storedPartHeaders(part.type);
 	// `filename` must be ASCII or some browsers drop the whole header and
 	// fall back to the URL; `filename*` carries the real name.
 	const ascii = part.filename.replace(/[^\x20-\x7e]|["\\]/g, "_");
@@ -410,7 +409,6 @@ export async function serveHeldPart(
 	);
 	// Never reused from the browser cache: every read passes the route's check.
 	headers.set("Cache-Control", "no-store");
-	headers.set("X-Content-Type-Options", "nosniff");
 	const res = await serveR2Object(bucket, part.key, request, headers);
 	return res ?? json({ error: "Attachment file not found" }, 404);
 }
@@ -646,7 +644,8 @@ approvalRoutes.get("/api/v1/approvals", async (c) => {
 			try {
 				const stub = getMailboxStub(c.env, mailbox);
 				const rows = (await stub.listSendApprovals({ status, limit })) as ApprovalRecord[];
-				found.push(...(await withConversations(stub, rows.map((r) => present(r, { mailbox, base })))));
+				const at = await presentContext(c, rows, mailbox, base);
+				found.push(...(await withConversations(stub, rows.map((r) => present(r, at)))));
 			} catch (e) {
 				console.error(`approvals: ${mailbox} unreadable:`, (e as Error).message);
 			}
