@@ -42,6 +42,16 @@ export function isPlainTextBody(body: string | null | undefined): boolean {
 	return !!body && body.trim() !== "" && !CLOSING_TAG.test(body) && !VOID_TAG.test(body);
 }
 
+/**
+ * What a message is stored with, one column for both kinds. The kind is read
+ * from the body again when it is sent (`isPlainTextBody`), so HTML that has no
+ * closing tag to show for it ("Tom &amp; Jerry", "<p>Hi") gets one.
+ */
+export function storedBody(html: string | null | undefined, text: string | null | undefined): string {
+	if (!html) return text || "";
+	return isPlainTextBody(html) ? `<div>${html}</div>` : html;
+}
+
 function escapeHtml(text: string): string {
 	return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 }
@@ -134,7 +144,7 @@ export function bodyAsHtml(body: string | null | undefined): string {
 
 // Stands in for indentation until htmlToTextLines has collapsed runs of spaces.
 const INDENT = "\u0001";
-const INNERMOST_LIST = /<(ul|ol)\b([^>]*)>((?:(?!<\/?(?:ul|ol)\b)[\s\S])*?)<\/\1\s*>/i;
+const INNERMOST_LIST = /<(ul|ol)\b([^>]*)>((?:(?!<\/?(?:ul|ol)\b)[\s\S])*?)<\/\1\s*>/gi;
 
 function listToText(tag: string, attrs: string, inner: string): string {
 	let n = Number(/\bstart\s*=\s*["']?(\d+)/i.exec(attrs)?.[1] ?? 1);
@@ -161,8 +171,10 @@ export function htmlToEmailText(html: string | null | undefined): string {
 	if (!html) return "";
 	let out = html;
 	// Innermost lists first, so an outer list sees its sub-lists as text lines.
-	for (let m = INNERMOST_LIST.exec(out); m; m = INNERMOST_LIST.exec(out)) {
-		out = out.slice(0, m.index) + listToText(m[1]!.toLowerCase(), m[2]!, m[3]!) + out.slice(m.index + m[0].length);
+	// All of a level in one pass: one at a time takes seconds for thousands.
+	for (let before = ""; before !== out; ) {
+		before = out;
+		out = out.replace(INNERMOST_LIST, (_list, tag: string, attrs: string, inner: string) => listToText(tag.toLowerCase(), attrs, inner));
 	}
 	return htmlToTextLines(out.replace(/<\/p>/gi, "</p>\n")).replaceAll(INDENT, "  ");
 }

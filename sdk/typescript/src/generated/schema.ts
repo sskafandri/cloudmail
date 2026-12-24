@@ -252,7 +252,7 @@ export interface paths {
         head?: never;
         /**
          * Pick models per role, activate a gateway, fallback and embeddings (admin, signed-in person)
-         * @description With a gateway active every role runs on it, except the prompt-injection scanner (always Workers AI) and embeddings when set to `workers-ai`. A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
+         * @description With a gateway active every role runs on it, except the ones kept on Workers AI: embeddings (`embeddings: "workers-ai"`) and the prompt-injection check (`injectionScanner: "workers-ai"`). A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
          */
         patch: operations["updateAiRouting"];
         trace?: never;
@@ -292,7 +292,7 @@ export interface paths {
         head?: never;
         /**
          * Pick the Workers AI model per role (admin, signed-in person)
-         * @description `models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. The prompt-injection scanner can't be changed. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). `SUMMARY_MODEL` applies only while summaries have no pick here. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
+         * @description `models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. The prompt-injection scanner's default is made for that check; another text model finds less. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). `SUMMARY_MODEL` applies only while summaries have no pick here. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.
          */
         patch: operations["updateWorkersAiRouting"];
         trace?: never;
@@ -2095,7 +2095,7 @@ export interface paths {
         put?: never;
         /**
          * Queue a message (also how Undo Send works)
-         * @description Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:"pending_approval", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body and delivery sends it as the HTML part: a `text` part, given or rendered from `markdown`, is not kept.
+         * @description Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:"pending_approval", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body, and delivery sends it as the HTML part with a plain-text part made from it. A `text` part you give is not kept. A repeat with the same `Idempotency-Key` gets the first answer again for 24 hours, whatever became of the message since; if that answer was never stored and the message was stopped meanwhile (undone, or cancelled), 409 `send_cancelled`. Neither sends it.
          */
         post: operations["scheduleSend"];
         delete?: never;
@@ -2114,7 +2114,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Cancel a queued send (Undo) */
+        /**
+         * Cancel a queued send (Undo)
+         * @description The message goes to Drafts. For an entry that is already `failed`, whose message is in Drafts, it only takes the entry off the list.
+         */
         delete: operations["cancelScheduledSend"];
         options?: never;
         head?: never;
@@ -2130,8 +2133,51 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Send a queued message immediately */
+        /**
+         * Send a queued message immediately
+         * @description 409: the message is already being sent or has gone, or with `code: not_sent` it was given up on before and is in Drafts. 503: over the send cap, it stays queued. 502 with `code: send_will_retry`: refused for a reason that can pass (a rate limit, sending setup in progress), and it is tried again by itself. 502 with `code: send_failed`: refused for good, or on the third try; the message is in Drafts. 502 with `code: send_unconfirmed`: no clear answer from the provider. The message may have been sent, so do not send it again automatically.
+         */
         post: operations["sendScheduledNow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/scheduled-sends/{emailId}/send-again": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send an unconfirmed message once more (signed-in person)
+         * @description For a message whose status is `unconfirmed` and that has had no delivery verdict since. `attempts` is the entry's `attempts` as listed: the stored message is sent again as it is, once, and any other request made from the same listing answers 409 `already_handled`. 502 `send_unconfirmed`: no clear answer again. 502 `send_refused`: the provider refused, nothing was sent, the message is still unconfirmed. Only a signed-in person who may send from the mailbox: an API token or connected app gets 403 `person_required`, so that a message of unknown outcome is never sent again by a program.
+         */
+        post: operations["sendUnconfirmedAgain"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mailboxes/{mailboxId}/scheduled-sends/{emailId}/mark-sent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record that an unconfirmed message did arrive (signed-in person)
+         * @description For a message whose status is `unconfirmed`. It becomes `sent`. `attempts` is the entry's `attempts` as listed; 409 `already_handled` when someone has acted on it since. Only a signed-in person who may send from the mailbox: an API token or connected app gets 403 `person_required`, so that a message of unknown outcome is never sent again by a program.
+         */
+        post: operations["markUnconfirmedSent"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2585,7 +2631,7 @@ export interface paths {
         put?: never;
         /**
          * Approve and send a held message exactly as stored, at most once
-         * @description Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final).
+         * @description Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final). 502 with `code: send_unconfirmed`: the provider gave no clear answer, so the message may have been sent; don't send it again.
          */
         post: operations["approveSendApproval"];
         delete?: never;
@@ -3665,8 +3711,8 @@ export interface paths {
         get: operations["listConnections"];
         put?: never;
         /**
-         * Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic) for some mailboxes
-         * @description `secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.
+         * Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic, a GitHub repository's issues) for some mailboxes
+         * @description `secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic); GitHub Issues, a fine-grained access token with Issues read and write on one repository, with `options.repo`. It is stored encrypted and never returned. A rule's `notify` action (or `create_ticket`, for a ticket connection) then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.
          */
         post: operations["createConnection"];
         delete?: never;
@@ -3723,7 +3769,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Send a sample notification now */
+        /**
+         * Send a sample notification now
+         * @description For a ticket connection, a read-only check of the credential and the repository or team instead: no ticket is opened.
+         */
         post: operations["testConnection"];
         delete?: never;
         options?: never;
@@ -3759,6 +3808,46 @@ export interface paths {
         put?: never;
         /** Send one notification again now */
         post: operations["retryConnectionDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/tickets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Recent tickets a ticket connection opened, newest first
+         * @description One ticket per conversation; replies to it are added as comments. Only tickets for mailboxes the connection covers now.
+         */
+        get: operations["listConnectionTickets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/{id}/tickets/{ticketId}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Try a failed ticket again now
+         * @description A ticket whose create may have reached the service is looked for first. The exception: when `lastError` says CloudMail cannot check for a duplicate, look in the repository before retrying, because that retry opens a new issue. For a linked ticket, its failed replies are sent again.
+         */
+        post: operations["retryConnectionTicket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4195,7 +4284,7 @@ export interface components {
              * @description Public https:// endpoint.
              */
             url?: string;
-            events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
+            events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
             /** @description null means every mailbox (administrators only). */
             mailboxes?: string[] | null;
             enabled?: boolean;
@@ -4245,7 +4334,7 @@ export interface components {
             endpointId?: string;
             eventId?: string;
             /** @enum {string} */
-            eventType?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded";
+            eventType?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded";
             /** Format: email */
             mailbox?: string;
             /** @enum {string} */
@@ -4770,6 +4859,8 @@ export interface components {
             disposition?: string;
             /** @description Refused at delivery; no blob stored. */
             blocked?: boolean | number;
+            /** @description Only for an image the body shows with `cid:`: a signed path that serves it without a session, for the web app's sandboxed message frame. Expires within two days. */
+            url?: string;
         };
         AttachmentPayload: {
             /** @description Base64 file contents. */
@@ -5550,8 +5641,11 @@ export interface components {
         ScheduledSend: {
             email_id: string;
             send_at: string;
-            /** @enum {string} */
-            status: "pending" | "sent" | "failed";
+            /**
+             * @description `unconfirmed`: the mail provider gave no clear answer, so it is not known whether the message was sent. It is not sent again automatically; a person decides in the app.
+             * @enum {string}
+             */
+            status: "pending" | "sending" | "sent" | "failed" | "unconfirmed";
             attempts?: number;
             last_error?: string | null;
             subject?: string | null;
@@ -5580,8 +5674,8 @@ export interface components {
         };
         RuleAction: {
             /** @enum {string} */
-            type: "move_to_folder" | "archive" | "apply_label" | "mark_read" | "star" | "trash" | "mark_spam" | "mute_thread" | "set_priority" | "skip_auto_draft" | "forward" | "copy_to_mailbox" | "reply_with_template" | "notify";
-            /** @description Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. */
+            type: "move_to_folder" | "archive" | "apply_label" | "mark_read" | "star" | "trash" | "mark_spam" | "mute_thread" | "set_priority" | "skip_auto_draft" | "forward" | "copy_to_mailbox" | "reply_with_template" | "notify" | "create_ticket";
+            /** @description Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. `notify` and `create_ticket` take a connection id (`con_…`) that covers this mailbox: a chat connection for `notify`, a ticket connection (GitHub Issues) for `create_ticket`. `create_ticket` opens one ticket per conversation and adds replies as comments; it is for `received` and `reply_received` rules only, and it never acts on automated mail, list mail or mail from ticket systems (github.com, linear.app, atlassian.net, zendesk.com), whatever the rule's `unless` conditions say. */
             value?: string;
         };
         Rule: {
@@ -5659,8 +5753,13 @@ export interface components {
             at: string;
         };
         Adapter: {
-            /** @enum {string} */
-            type: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+            /** @description The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers. */
+            type: string;
+            /**
+             * @description `notify` posts a message (rule action `notify`); `ticket` opens a ticket per conversation (rule action `create_ticket`).
+             * @enum {string}
+             */
+            kind: "notify" | "ticket";
             label: string;
             description: string;
             /** @description What the credential is. */
@@ -5669,13 +5768,24 @@ export interface components {
             secretHelp: string;
             /** @description Telegram: a chat must be paired (POST /connections/{id}/pair) before anything is sent. */
             needsPairing?: boolean;
+            /** @description Settings a connection needs beside the credential, sent in `options` (GitHub Issues: `repo`). */
+            optionFields?: {
+                /** @enum {string} */
+                key: "repo" | "teamId";
+                label: string;
+                help: string;
+                placeholder: string;
+                required: boolean;
+            }[];
+            /** @description Built but not offered yet; listed only when the deployment turns it on. */
+            preview?: boolean;
             installed: boolean;
         };
         Connection: {
             /** @description `con_` and 24 hex characters. */
             id: string;
-            /** @enum {string} */
-            adapter: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+            /** @description The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers. */
+            adapter: string;
             name: string;
             mailboxes: string[] | null;
             /** @enum {string} */
@@ -5693,6 +5803,34 @@ export interface components {
             chatId?: string;
             /** @description Telegram: the chat's name when it was paired. */
             chatName?: string;
+            /** @description GitHub Issues: the repository issues go to, `owner/name`. Required for GitHub Issues. */
+            repo?: string;
+            /** @description A team's id (a UUID), for adapters that need one. */
+            teamId?: string;
+        };
+        Ticket: {
+            /** @description `tkt_` and 20 hex characters. */
+            id: string;
+            /**
+             * @description `pending`: waiting to be created; `creating`: a create was sent; `searching`: looking for an issue a create may have made, before creating again; `linked`: the issue exists; `failed`: given up (retry it).
+             * @enum {string}
+             */
+            state: "pending" | "searching" | "creating" | "linked" | "failed";
+            /** @description The issue's key, such as `#12`. */
+            remoteKey: string | null;
+            url: string | null;
+            subject: string;
+            mailbox: string;
+            /** @description The address the conversation was delivered to. Replies to it are kept apart per address. */
+            deliveredTo: string;
+            lastError: string | null;
+            comments: {
+                sent: number;
+                pending: number;
+                failed: number;
+            };
+            createdAt: string;
+            updatedAt: string;
         };
         TelegramChat: {
             id: string;
@@ -6066,6 +6204,11 @@ export interface components {
             disabledRoles: string[];
             /** @enum {string} */
             embeddingsMode: "gateway" | "workers-ai" | "off";
+            /**
+             * @description Where the prompt-injection check runs while a gateway is active.
+             * @enum {string}
+             */
+            injectionScanner: "gateway" | "workers-ai";
         };
         AiRoleProblem: {
             /** @enum {string} */
@@ -6115,7 +6258,7 @@ export interface components {
                  * @enum {string}
                  */
                 source: "admin" | "env" | "default";
-                /** @description The prompt-injection scanner: never changeable. */
+                /** @description Shown, but not changeable. No role is locked today. */
                 locked: boolean;
             }[];
             /** @description Model id → what Test found. */
@@ -7297,6 +7440,11 @@ export interface operations {
                     fallbackToWorkersAi?: boolean;
                     /** @enum {string} */
                     embeddings?: "gateway" | "workers-ai" | "off";
+                    /**
+                     * @description `workers-ai` keeps the prompt-injection check on Workers AI while a gateway is active.
+                     * @enum {string}
+                     */
+                    injectionScanner?: "gateway" | "workers-ai";
                 };
             };
         };
@@ -11728,7 +11876,10 @@ export interface operations {
     };
     listScheduledSends: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description `unconfirmed`: only sends whose outcome is not known and that have had no delivery verdict since. `failed`: only sends given up on in the last seven days whose message is still in Drafts, unchanged. At most 100, newest first. Omit for every entry. */
+                status?: "unconfirmed" | "failed";
+            };
             header?: never;
             path: {
                 /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
@@ -11878,7 +12029,84 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["IdempotencyConflict"];
+            502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    sendUnconfirmedAgain: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Message id. */
+                emailId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description The entry's `attempts` as listed. */
+                    attempts: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Status"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    markUnconfirmedSent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mailbox address, e.g. support@example.com (URL-encoded). */
+                mailboxId: string;
+                /** @description Message id. */
+                emailId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description The entry's `attempts` as listed. */
+                    attempts: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Status"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     listBlockedSenders: {
@@ -15438,7 +15666,7 @@ export interface operations {
                     "application/json": {
                         events?: {
                             /** @enum {string} */
-                            type?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded";
+                            type?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded";
                             label?: string;
                             hint?: string;
                         }[];
@@ -15535,7 +15763,7 @@ export interface operations {
     listConnections: {
         parameters: {
             query?: {
-                adapter?: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+                adapter?: string;
                 /** @description Only connections that cover this mailbox. */
                 mailbox?: string;
             };
@@ -15568,8 +15796,8 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @enum {string} */
-                    adapter: "discord" | "slack" | "telegram" | "teams" | "ntfy";
+                    /** @description The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers. */
+                    adapter: string;
                     name: string;
                     mailboxes: string[] | null;
                     secret: string;
@@ -15744,6 +15972,8 @@ export interface operations {
                         ok: boolean;
                         status: number | null;
                         error: string | null;
+                        /** @description Ticket connections: what the check found. */
+                        detail?: string;
                     };
                 };
             };
@@ -15808,6 +16038,66 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    listConnectionTickets: {
+        parameters: {
+            query?: {
+                /** @description Default 50. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Ticket"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    retryConnectionTicket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource id. */
+                id: string;
+                /** @description ticketId */
+                ticketId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Ticket"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Unprocessable"];
         };
     };
     adoptConnection: {
@@ -15880,7 +16170,7 @@ export interface operations {
                      * @description https only; private and internal hosts are refused.
                      */
                     url: string;
-                    events: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
+                    events: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
                     /** @description Omit or null for every mailbox (administrators only). */
                     mailboxes?: string[] | null;
                     enabled?: boolean;
@@ -16012,7 +16302,7 @@ export interface operations {
                     name?: string;
                     /** Format: uri */
                     url?: string;
-                    events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
+                    events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
                     mailboxes?: string[] | null;
                     enabled?: boolean;
                 };
@@ -16081,7 +16371,7 @@ export interface operations {
                     name?: string;
                     /** Format: uri */
                     url?: string;
-                    events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
+                    events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
                     mailboxes?: string[] | null;
                     enabled?: boolean;
                 };
@@ -16691,7 +16981,7 @@ export interface operations {
                         webhook?: {
                             id?: string;
                             url?: string;
-                            events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
+                            events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
                             /** @description whsec_…, shown once. */
                             secret?: string | null;
                         } | null;
@@ -16881,7 +17171,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         error?: string;
-                        events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
+                        events?: ("message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded")[];
                     };
                 };
             };
@@ -16897,7 +17187,7 @@ export interface operations {
                 /** @description Repeatable. Only these mailboxes (must be readable). */
                 mailbox?: string;
                 /** @description Repeatable. Only these event types. */
-                event?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded";
+                event?: "message.received" | "message.reply_received" | "message.sent" | "message.delivery_failed" | "message.delivery_unconfirmed" | "message.bounced" | "message.opened" | "message.clicked" | "followup.due" | "deliverability.warning" | "usage.budget_exceeded";
             };
             header?: never;
             path?: never;

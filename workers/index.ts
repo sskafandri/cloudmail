@@ -9,6 +9,7 @@ import { sendEmail } from "./email-sender";
 import { MAILBOX_DATABASE_LIMIT_BYTES } from "../shared/mailbox-storage";
 import {
 	canServeInline,
+	storedPartHeaders,
 	storeAttachments,
 	attachmentKey,
 	rawMessageKey,
@@ -42,7 +43,9 @@ import {
 	INSTANCE_IDEMPOTENT_ROUTES,
 	MAILBOX_IDEMPOTENT_ROUTES,
 	mountIdempotency,
+	IDEMPOTENT_REPLAYED_HEADER,
 } from "./lib/idempotency";
+import { IDEMPOTENCY_TTL_MS } from "./lib/idempotency-store";
 import {
 	trackOutgoingHtml,
 	trackingBaseUrlFromRequest,
@@ -90,6 +93,8 @@ import {
 import { FORWARDED_HEADER } from "../shared/forwarding";
 import { normalizeForwardAddress } from "../shared/forward-addresses";
 import { notifyGrandfatheredForward, requestForwardConfirmation } from "./lib/forward-notice";
+import { adapterListed, adapterNotListedProblem, connectionActionKindProblem } from "../shared/adapters";
+import { normalizeMessageId } from "./lib/ticket-event";
 import {
 	describeDsnFailure,
 	extractOriginalMessageId,
@@ -126,6 +131,7 @@ import { agentInboxRoutes } from "./routes/agent-inboxes";
 import { forgetAgentInboxForMailbox } from "./lib/agent-inboxes";
 import { eventsRoutes } from "./routes/events";
 import { stateResponse } from "./lib/mailbox-state";
+import { UNCONFIRMED_SEND_NOTICE } from "../shared/send-errors";
 import { timed, timedMiddleware } from "./lib/server-timing";
 import { describeAuthority } from "./lib/token-authority";
 import {
@@ -230,7 +236,7 @@ import {
 import * as templates from "./lib/templates";
 import { sendRuleTemplateReply } from "./lib/rule-reply";
 import * as sequences from "./lib/sequences";
-import { bodyAsHtml } from "../shared/plain-text-html";
+import { bodyAsHtml, storedBody } from "../shared/plain-text-html";
 import { MARKDOWN_MAX_CHARS, markdownToEmailHtml } from "../shared/markdown-email";
 import {
 	APP_NAME_MAX_LENGTH,
@@ -796,6 +802,9 @@ app.on(
  */
 const requireSend = requireAnyCapability(["sendAs", "sendOnBehalf"]);
 
+/** The answer for a send whose provider gave no clear reply. Never worded as a failure. */
+const SEND_UNCONFIRMED = { error: UNCONFIRMED_SEND_NOTICE, code: "send_unconfirmed" };
+
 app.on(
 	["POST"],
 	[
@@ -831,7 +840,12 @@ app.on(
  */
 app.on(
 	["POST"],
-	"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-now",
+	[
+		"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-now",
+		// Deciding about a send whose outcome is not known is sending too.
+		"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-again",
+		"/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/mark-sent",
+	],
 	requireSend,
 );
 
@@ -2619,7 +2633,7 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 		id: messageId, subject, sender: fromEmail, recipient: toStr,
 		cc: cc ? (Array.isArray(cc) ? cc.join(", ") : cc).toLowerCase() : null,
 		bcc: bcc ? (Array.isArray(bcc) ? bcc.join(", ") : bcc).toLowerCase() : null,
-		date: new Date().toISOString(), body: html || text || "",
+		date: new Date().toISOString(), body: storedBody(html, text),
 		in_reply_to: in_reply_to || null, email_references: references ? JSON.stringify(references) : null,
 		thread_id: thread_id || in_reply_to || messageId, message_id: outgoingMessageId,
 		// Handed to the provider below, inside `waitUntil`; `recordDelivery`
@@ -2683,7 +2697,7 @@ app.post("/api/v1/mailboxes/:mailboxId/emails", async (c: AppContext) => {
 			})
 			.catch(async (e) => {
 				console.error("Deferred email delivery failed:", (e as Error).message);
-				await recordDelivery(stub, messageId, { thrown: e });
+				await recordDelivery(stub, messageId, { thrown: e, ...(bulk ? { ask: false } : {}) });
 				await noteProviderSuppression(c.env, [toStr, ...[cc, bcc].flat()].join(",").split(","), e);
 			}),
 	);
@@ -2847,7 +2861,7 @@ app.post("/api/v1/mailboxes/:mailboxId/drafts", async (c: AppContext) => {
 app.get("/api/v1/mailboxes/:mailboxId/emails/:id", async (c: AppContext) => {
 	const email = await c.var.mailboxStub.getEmailByRef(c.req.param("id")!);
 	if (!email) return c.json({ error: "Email not found" }, 404);
-	const [secured] = await withMessageSecurity(c.env, [email]);
+	const [secured] = await withMessageSecurity(c.env, [email], c.req.param("mailboxId")!);
 	return new Response(JSON.stringify(secured), {
 		headers: { "Content-Type": "application/json" },
 	});
@@ -3012,7 +3026,7 @@ app.get("/api/v1/mailboxes/:mailboxId/threads/:threadId", async (c: AppContext) 
 		c.req.param("threadId")!,
 		folder ? { folder } : {},
 	);
-	return c.json(await withMessageSecurity(c.env, emails));
+	return c.json(await withMessageSecurity(c.env, emails, c.req.param("mailboxId")!));
 });
 
 app.post("/api/v1/mailboxes/:mailboxId/threads/:threadId/read", async (c: AppContext) => {
@@ -3388,9 +3402,42 @@ app.put("/api/v1/mailboxes/:mailboxId/emails/:id/priority", async (c: AppContext
 
 // -- Scheduled send / undo send -------------------------------------
 
-app.get("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =>
-	c.json(await c.var.mailboxStub.listScheduledSends()),
-);
+app.get("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) => {
+	// `?status=unconfirmed`: only the sends still waiting for a person, which
+	// is what the app's notice asks for. Without it, every entry, as before.
+	if (c.req.query("status") === "unconfirmed") return c.json(await c.var.mailboxStub.listUnconfirmedSends());
+	// `?status=failed`: only those given up on in the last week and not dealt with.
+	if (c.req.query("status") === "failed") return c.json(await c.var.mailboxStub.listFailedSends());
+	return c.json(await c.var.mailboxStub.listScheduledSends());
+});
+
+/**
+ * Remove the draft a queued message was written in.
+ *
+ * The draft goes now the message is safely queued, and only now: a failure to
+ * store the outgoing copy leaves the user's text where they can still find it.
+ * Scoped to the Drafts folder by the DO, so a send cannot be used to destroy a
+ * received message by passing its id. An unknown id reports false and is
+ * ignored: the draft having already been tidied up elsewhere is not a reason to
+ * fail a send that has happened.
+ *
+ * Never fatal. A transient RPC or SQL failure here must not turn a successful
+ * send into a 500: the composer would report a failed send for mail already on
+ * its way. The cost is a draft left in Drafts, which the user can see and
+ * discard. The answer (`superseded_draft`) says what happened either way.
+ */
+async function supersedeDraft(c: AppContext, messageId: string, draftId: string | null | undefined): Promise<boolean> {
+	let removed = false;
+	if (!draftId) return removed;
+	try {
+		const { deleted, attachmentKeys } = await c.var.mailboxStub.destroySupersededDraft(draftId);
+		removed = deleted > 0;
+		await deleteAttachmentBlobs(c.env.BUCKET, attachmentKeys);
+	} catch (e) {
+		console.error(`Queued ${messageId} but could not supersede draft ${draftId}:`, e);
+	}
+	return removed;
+}
 
 /**
  * Queue an outbound message for later delivery.
@@ -3412,8 +3459,8 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 	const schedule = ScheduleFieldsBody.parse(raw);
 	const { to, cc, bcc, from, subject, attachments, in_reply_to, references, thread_id } = body;
 	// `text` feeds the size check and the approval preview only. The row has one
-	// body column and delivery sends it as the HTML part, so a text part, given
-	// or rendered from Markdown, is not kept (the OpenAPI description says so).
+	// body column; delivery sends it as the HTML part and makes the text part
+	// from it, so one given here is not kept (the OpenAPI description says so).
 	const { html, text } = sendBodyParts(body);
 
 	/**
@@ -3449,6 +3496,23 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 		: Date.now() + schedule.delay_seconds! * 1000;
 	if (Number.isNaN(sendAtMs)) return c.json({ error: "Invalid 'send_at' timestamp" }, 400);
 
+	/**
+	 * A repeat of a request that queued the message and was then cut off, before
+	 * its answer could be kept for the repeat: the message is there, so it is
+	 * answered again and not queued a second time. Before the checks below: what
+	 * they say may have changed since, and the message is accepted.
+	 */
+	const repeatId = c.var.idempotentId;
+	const queued = repeatId ? await c.var.mailboxStub.queuedSend(repeatId) : null;
+	if (repeatId && queued && Date.now() - queued.queuedAt < IDEMPOTENCY_TTL_MS) {
+		if (queued.stopped) {
+			return c.json({ error: "This message was stopped before it was sent. To send it, send it again as a new message.", code: "send_cancelled" }, 409);
+		}
+		const superseded_draft = await supersedeDraft(c, repeatId, schedule.supersedes_draft_id);
+		c.header(IDEMPOTENT_REPLAYED_HEADER, "true");
+		return c.json({ id: repeatId, status: "scheduled", send_at: queued.sendAt, superseded_draft }, 201);
+	}
+
 	let toStr: string, fromEmail: string, fromDomain: string;
 	try {
 		({ toStr, fromEmail, fromDomain } = validateSender(
@@ -3471,7 +3535,7 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 		if (rejected) return c.json(rejected.body, rejected.status);
 	}
 
-	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
+	const { messageId, outgoingMessageId } = generateMessageId(fromDomain, queued ? undefined : repeatId);
 	const sendAtIso = new Date(sendAtMs).toISOString();
 
 	// Threading. A client can only tell us the immediate parent, but RFC 5322
@@ -3604,7 +3668,7 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 			cc: cc ? (Array.isArray(cc) ? cc.join(", ") : cc).toLowerCase() : null,
 			bcc: bcc ? (Array.isArray(bcc) ? bcc.join(", ") : bcc).toLowerCase() : null,
 			date: sendAtIso,
-			body: html || text || "",
+			body: storedBody(html, text),
 			in_reply_to: replyMsgId,
 			email_references:
 				replyReferences.length > 0 ? JSON.stringify(replyReferences) : null,
@@ -3655,45 +3719,17 @@ app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends", async (c: AppContext) =
 	);
 
 	// Replying implies you've read the conversation, and that's true the moment
-	// you hit send — not whenever delivery happens to fire.
-	if (threadToMarkRead) await c.var.mailboxStub.markThreadRead(threadToMarkRead);
-
-	/**
-	 * The draft goes now the message is safely queued, and only now.
-	 *
-	 * After `createScheduledEmail`, so a failure to store the outgoing copy leaves
-	 * the user's text where they can still find it. Scoped to the Drafts folder by
-	 * the DO, so a send cannot be used to destroy a received message by passing
-	 * its id. An unknown id reports zero and is ignored — the draft having already
-	 * been tidied up elsewhere is not a reason to fail a send that has happened.
-	 */
-	let supersededDraft = false;
-	if (schedule.supersedes_draft_id) {
-		/**
-		 * Never fatal. The message is queued by this point, so a transient RPC or SQL
-		 * failure here must not turn a successful send into a 500: the composer would
-		 * report a failed send for mail already on its way, and the retry would queue
-		 * a duplicate — which is the entire bug this route exists to remove, arriving
-		 * from one step further along.
-		 *
-		 * The cost of swallowing it is a draft left in Drafts, which the user can see
-		 * and discard. The cost of surfacing it is a duplicate send. `superseded_draft`
-		 * reports what actually happened either way.
-		 */
+	// you hit send — not whenever delivery happens to fire. Never fatal, like the
+	// draft below: the message is queued.
+	if (threadToMarkRead) {
 		try {
-			const { deleted, attachmentKeys } =
-				await c.var.mailboxStub.destroySupersededDraft(
-					schedule.supersedes_draft_id,
-				);
-			supersededDraft = deleted > 0;
-			await deleteAttachmentBlobs(c.env.BUCKET, attachmentKeys);
+			await c.var.mailboxStub.markThreadRead(threadToMarkRead);
 		} catch (e) {
-			console.error(
-				`Queued ${messageId} but could not supersede draft ${schedule.supersedes_draft_id}:`,
-				e,
-			);
+			console.error(`Queued ${messageId} but could not mark its thread read:`, e);
 		}
 	}
+
+	const supersededDraft = await supersedeDraft(c, messageId, schedule.supersedes_draft_id);
 
 	return c.json(
 		{
@@ -3740,21 +3776,101 @@ app.post(
 			case "sent":
 				return c.json({ status: "sent" });
 			case "already":
+				// Settled meanwhile without a clear answer: not "already sent".
+				if (result.current === "unconfirmed") return c.json(SEND_UNCONFIRMED, 502);
+				// The web app reads "already" as "it is on its way". A message that
+				// was not sent (more than a day late, or out of attempts) must not
+				// be reported in those words.
+				if (result.current === "failed") {
+					return c.json({ error: "This message was not sent. The reason is shown with it.", code: "not_sent" }, 409);
+				}
 				return c.json({ error: `Cannot send — already ${result.current}` }, 409);
 			case "deferred":
 				return c.json({ error: result.error }, 503);
+			case "unconfirmed":
+				// Not "failed": it may have gone out, and a caller told it failed
+				// would send it again.
+				return c.json({ ...SEND_UNCONFIRMED, detail: result.error }, 502);
 			default:
+				// Final (in Drafts), or waiting in Scheduled for the next try: a caller
+				// that sends the message again in the second case sends it twice.
 				return c.json(
-					{
-						error: result.exhausted
-							? `Delivery failed and the message has been saved to Drafts: ${result.error}`
-							: `Delivery failed, and will be retried: ${result.error}`,
-					},
+					result.exhausted
+						? { error: `Delivery failed and the message has been saved to Drafts: ${result.error}`, code: "send_failed" }
+						: { error: `Delivery failed, and will be retried: ${result.error}`, code: "send_will_retry" },
 					502,
 				);
 		}
 	},
 );
+
+/**
+ * The two things a person can do about a send whose outcome is not known
+ * (`status: unconfirmed`): send it once more, or say it did arrive.
+ *
+ * For a signed-in person only; anything else gets 403 `person_required`:
+ * "the app never sends it again by itself" has to include programs acting
+ * through it. An agent sees the state in the scheduled-send
+ * list and in `message.delivery_unconfirmed`, and can write a new message
+ * through the normal path, with its normal approval.
+ */
+const UNCONFIRMED_PERSON_REQUIRED = {
+	error: "Only a signed-in person can decide what happens to a message that may or may not have been sent, not an API token or connected app.",
+	code: "person_required",
+};
+
+/**
+ * A signed-in person: a session of this app, a user signed in through
+ * Cloudflare Access, or local development. Named by what is allowed, so
+ * anything else is refused.
+ */
+function requirePersonForUnconfirmed(c: AppContext): Response | null {
+	const method = c.var.authMethod ?? c.var.principal.credential?.method ?? "access";
+	const person =
+		method === "session" ||
+		method === "dev" ||
+		(method === "access" && (c.var.principal.identity?.kind ?? c.var.accessIdentity?.kind) === "user");
+	return person ? null : c.json(UNCONFIRMED_PERSON_REQUIRED, 403);
+}
+
+/**
+ * Both actions name the state they were decided on: the attempt count the
+ * person's screen showed. If it has moved, someone else acted first.
+ */
+const UnconfirmedActionBody = z.object({ attempts: z.number().int().min(0).max(1000) }).strict();
+
+app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/send-again", async (c: AppContext) => {
+	const refused = requirePersonForUnconfirmed(c);
+	if (refused) return refused;
+	const { attempts } = UnconfirmedActionBody.parse(await c.req.json().catch(() => ({})));
+	const result = await c.var.mailboxStub.sendUnconfirmedAgain(c.req.param("emailId")!, attempts);
+	if (!result) return c.json({ error: "Scheduled send not found" }, 404);
+	switch (result.status) {
+		case "sent":
+			return c.json({ status: "sent" });
+		case "already":
+			// Someone else acted first (another device, a second click).
+			return c.json({ error: "This message has already been dealt with.", code: "already_handled", status: result.current }, 409);
+		case "deferred":
+			return c.json({ error: result.error }, 503);
+		case "unconfirmed":
+			return c.json({ ...SEND_UNCONFIRMED, detail: result.error }, 502);
+		default:
+			return c.json({ error: `The message was not sent again: ${result.error}`, code: "send_refused" }, 502);
+	}
+});
+
+app.post("/api/v1/mailboxes/:mailboxId/scheduled-sends/:emailId/mark-sent", async (c: AppContext) => {
+	const refused = requirePersonForUnconfirmed(c);
+	if (refused) return refused;
+	const { attempts } = UnconfirmedActionBody.parse(await c.req.json().catch(() => ({})));
+	const result = await c.var.mailboxStub.markUnconfirmedSent(c.req.param("emailId")!, attempts);
+	if (!result) return c.json({ error: "Scheduled send not found" }, 404);
+	if (result.status === "already") {
+		return c.json({ error: "This message has already been dealt with.", code: "already_handled", status: result.current }, 409);
+	}
+	return c.json({ status: "sent" });
+});
 
 // -- Blocked senders ------------------------------------------------
 
@@ -4006,10 +4122,15 @@ async function ruleTargetProblem(c: AppContext, actions: readonly { type: string
 			if (!(await templates.getTemplate(c.env.BUCKET, target))) {
 				return c.json({ error: `There is no template "${target}". Create it first (POST /templates).`, code: "template_not_found" }, 422);
 			}
-		} else if (action.type === "notify") {
+		} else if (action.type === "notify" || action.type === "create_ticket") {
 			const connection = await webhookStub(c.env)?.getConnection(target).catch(() => null);
 			if (!connection || (connection.mailboxes !== null && !connection.mailboxes.includes(mailboxId))) {
 				return c.json({ error: `${target} is not a connection that covers this mailbox.`, code: "connection_invalid" }, 422);
+			}
+			const kindProblem = connectionActionKindProblem(action.type, connection.adapter);
+			if (kindProblem) return c.json({ error: kindProblem, code: "connection_kind" }, 422);
+			if (!adapterListed(connection.adapter, c.env)) {
+				return c.json({ error: adapterNotListedProblem(connection.adapter), code: "adapter_not_listed" }, 422);
 			}
 		} else if (action.type === "copy_to_mailbox") {
 			const exists = target !== mailboxId && (await c.env.BUCKET.head(`mailboxes/${target}.json`)) !== null;
@@ -4242,8 +4363,7 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 		);
 	}
 
-	const headers = new Headers();
-	headers.set("Content-Type", attachment.mimetype);
+	const headers = storedPartHeaders(attachment.mimetype);
 
 	// The same URL backs three things: the download link, the `cid:` images
 	// rewritten into the message body, and the preview overlay. Only the first
@@ -4276,10 +4396,6 @@ app.get("/api/v1/mailboxes/:mailboxId/emails/:emailId/attachments/:attachmentId"
 	// id. `private` rather than `public` so a shared cache cannot serve one
 	// mailbox's attachment to another caller.
 	headers.set("Cache-Control", "private, max-age=31536000, immutable");
-	// Belt and braces alongside the allowlist above: even for a type we agreed to
-	// serve inline, the browser must honour the declared `Content-Type` rather
-	// than sniffing the bytes and deciding a `text/plain` part is really HTML.
-	headers.set("X-Content-Type-Options", "nosniff");
 
 	// Range, If-Range and If-None-Match, so media seeking, PDF viewers and
 	// resumed downloads read only what they need; see `serveR2Object`. The
@@ -4908,6 +5024,13 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 	const notifyJobs = (ruleOutcome?.jobs ?? [])
 		.filter((job) => job.type === "notify" && !trust.failed && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH)
 		.map((job) => ({ kind: "notify" as const, target: job.target, ruleId: job.ruleId }));
+	// Tickets: the same refusals as notifications. The address that routed the
+	// message here goes with it, so a group's copies make one ticket. Mail with no
+	// Message-ID also takes its received event id, which every copy shares.
+	const receivedId = normalizeMessageId(inboundMessageId) ? null : input.eventId;
+	const ticketJobs = (ruleOutcome?.jobs ?? [])
+		.filter((job) => job.type === "create_ticket" && !trust.failed && targetFolder !== Folders.SPAM && targetFolder !== Folders.TRASH)
+		.map((job) => ({ kind: "ticket" as const, target: job.target, ruleId: job.ruleId, deliveredTo: route.deliveredTo, receivedId }));
 	const ruleJobs = [...(ruleOutcome?.jobs ?? [])
 		.filter((job) => job.type === "forward")
 		.filter((job) => {
@@ -4923,7 +5046,7 @@ async function deliverToMailbox(mailboxId: string, input: InboundDelivery) {
 			if (refusal) console.log(`Rule ${job.ruleId} for ${mailboxId}: not forwarding to ${job.target}: ${refusal}`);
 			return refusal === null;
 		})
-		.map((job) => ({ kind: "forward" as "forward" | "notify", target: job.target, ruleId: job.ruleId })), ...notifyJobs];
+		.map((job) => ({ kind: "forward" as const, target: job.target, ruleId: job.ruleId })), ...notifyJobs, ...ticketJobs];
 
 	// Whether the `message.received` event needs sending now; see below.
 	let eventPending = true;

@@ -159,8 +159,8 @@ export interface Attachment {
 	content_id?: string;
 	disposition?: string;
 	/**
-	 * Where the bytes are, when not under `emails/:id/attachments/:id`: a held
-	 * message's parts live under its approval. `cid:` images resolve to this.
+	 * Where the message frame loads an inline image from: a signed path, since
+	 * the frame sends no session cookie. `cid:` images resolve to this.
 	 */
 	url?: string;
 	/**
@@ -338,7 +338,8 @@ export interface Signature {
 export interface ScheduledSend {
 	email_id: string;
 	send_at: string;
-	status: "pending" | "sent" | "failed";
+	/** `unconfirmed`: the provider gave no clear answer; a person decides (see UnconfirmedSendsNotice). */
+	status: "pending" | "sending" | "sent" | "failed" | "unconfirmed";
 	attempts: number;
 	last_error: string | null;
 	subject: string | null;

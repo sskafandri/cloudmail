@@ -10,7 +10,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { app as apiApp } from "../workers/index";
 import { createAuthGate, createAuthenticate, type AuthDeps } from "../workers/auth/middleware";
 import { createAuthRoutes } from "../workers/auth/routes";
@@ -26,6 +26,7 @@ import type { Env } from "../workers/types";
 import { sqliteAuthStore } from "./helpers/suppression-store";
 import { prepareOutgoingHtml } from "../shared/outgoing-html";
 import { APP_VERSION } from "../shared/app-version";
+import { UNCONFIRMED_SEND_NOTICE } from "../shared/send-errors";
 import { minorRelease } from "../shared/cli-version";
 import { handleHeldImage } from "../workers/routes/held-image";
 
@@ -84,12 +85,13 @@ function doContext() {
 	return ctx;
 }
 
-function build(opts: { tracking?: boolean } = {}) {
+function build(opts: { tracking?: boolean; /** What the mail service does with a message; default: takes it. */ send?: (message: { to: unknown }) => unknown } = {}) {
 	const store = sqliteAuthStore();
 	const bucket = fakeBucket();
 	const ctx = doContext();
 	const clock = { now: Date.UTC(2026, 9, 26) };
 	const sent: { to: unknown; subject: string; html?: string }[] = [];
+	const deliveries: unknown[] = [];
 	const stub = {
 		getSendApproval: async (id: string) => approvalsDo.getApproval(ctx, id),
 		listSendApprovals: async (o: never) => approvalsDo.listApprovals(ctx, o),
@@ -98,7 +100,9 @@ function build(opts: { tracking?: boolean } = {}) {
 		finishSendApproval: async (id: string, fence: string, o: never) => approvalsDo.finishApproval(ctx, id, fence, o),
 		createSendApproval: async (i: approvalsDo.CreateApprovalInput) => approvalsDo.createApproval(ctx, i),
 		updatePendingSendApproval: async (id: string, u: never) => approvalsDo.updatePendingApproval(ctx, id, u),
-		recordDelivery: async () => null,
+		recordDelivery: async (_id: string, outcome: unknown) => void deliveries.push(outcome),
+		deleteEmail: async () => ({ attachmentKeys: [] }),
+		messageSent: async () => null,
 		markThreadRead: async () => null,
 		createScheduledEmail: async () => null,
 		rejectSendApproval: async (id: string, o: never) => approvalsDo.rejectApproval(ctx, id, o),
@@ -119,6 +123,7 @@ function build(opts: { tracking?: boolean } = {}) {
 		EMAIL: {
 			async send(message: { to: unknown; subject: string; html?: string }) {
 				sent.push(message);
+				await opts.send?.(message);
 				return { messageId: `msg-${sent.length}` };
 			},
 		},
@@ -162,7 +167,7 @@ function build(opts: { tracking?: boolean } = {}) {
 	const settle = async () => {
 		while (pending.length) await Promise.all(pending.splice(0));
 	};
-	return { request, store, bucket, ctx, clock, env, sent, settle };
+	return { request, store, bucket, ctx, clock, env, sent, deliveries, settle, pending };
 }
 
 type H = ReturnType<typeof build>;
@@ -391,9 +396,14 @@ describe("approvals routes", () => {
 		const one = (await (await h.request(`${BASE}/${id}`, { cookie })).json()) as { approval: { messages: { attachments: { sig?: string }[] }[] } };
 		expect(one.approval.messages[0]!.attachments[0]!.sig).toMatch(/^\d+\./);
 
-		// No cookie, as from the sandboxed frame.
+		// The cross-mailbox list uses the same per-mailbox signing context.
+		const across = (await (await h.request("/api/v1/approvals", { cookie })).json()) as typeof list;
+		const fromAcross = across.approvals.find((a) => a.id === id)!.messages[0]!.attachments[0]!.sig!;
+
+		// Exercise the cross-mailbox URL without a cookie. Two valid reads need
+		// not issue identical signatures if their expiry windows differ.
 		const mb = encodeURIComponent(SUPPORT.toLowerCase());
-		const signed = await h.request(`/held/${mb}/${id}/0/0?sig=${encodeURIComponent(sig)}`);
+		const signed = await h.request(`/held/${mb}/${id}/0/0?sig=${encodeURIComponent(fromAcross)}`);
 		expect(signed.status).toBe(200);
 		expect(signed.headers.get("content-type")).toBe("image/png");
 		expect(signed.headers.get("content-disposition")).toBe("inline");
@@ -407,9 +417,50 @@ describe("approvals routes", () => {
 		// The API route still wants a session or token.
 		expect((await h.request(`${BASE}/${id}/messages/0/attachments/0`)).status).toBe(401);
 
+		// Invalid percent escapes are a missing resource, not a server error.
+		expect((await h.request(`/held/bad%/${id}/0/0?sig=invalid`)).status).toBe(404);
+
 		// Once rejected, the signed URL stops working too.
 		expect((await h.request(`${BASE}/${id}/reject`, post({}, { cookie }))).status).toBe(200);
+		const history = (await (await h.request("/api/v1/approvals?status=rejected", { cookie })).json()) as typeof list;
+		expect(history.approvals.find((a) => a.id === id)!.messages[0]!.attachments[0]).not.toHaveProperty("sig");
 		expect((await h.request(`/held/${mb}/${id}/0/0?sig=${encodeURIComponent(sig)}`)).status).toBe(404);
+	});
+
+	it("a held image loads on a deployment with no IMAGE_PROXY_SECRET, signed with the generated key", async () => {
+		const h = build();
+		delete (h.env as { IMAGE_PROXY_SECRET?: string }).IMAGE_PROXY_SECRET;
+		const cookie = await setupOwner(h);
+		const hermes = await token(h, cookie, "hermes-img", ["mail:read", "mail:send"]);
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+		const res = await h.request(EMAILS, post({
+			...message,
+			html: '<img src="cid:chart@x">',
+			attachments: [{ filename: "chart.png", type: "image/png", disposition: "inline", contentId: "chart@x", content: png.toString("base64") }],
+		}, { bearer: hermes.secret }));
+		const { approval_id: id } = (await res.json()) as { approval_id: string };
+		const one = (await (await h.request(`${BASE}/${id}`, { cookie })).json()) as { approval: { messages: { attachments: { sig?: string }[] }[] } };
+		const sig = one.approval.messages[0]!.attachments[0]!.sig!;
+		const path = `/held/${encodeURIComponent(SUPPORT)}/${id}/0/0`;
+		const image = await h.request(`${path}?sig=${encodeURIComponent(sig)}`);
+		expect(image.status).toBe(200);
+		expect(Buffer.from(await image.arrayBuffer()).equals(png)).toBe(true);
+		// The generated key is kept, so a signature from before still works; a key set later replaces it.
+		expect((await h.request(`${path}?sig=${encodeURIComponent(sig)}`)).status).toBe(200);
+		(h.env as { IMAGE_PROXY_SECRET?: string }).IMAGE_PROXY_SECRET = "set-later";
+		expect((await h.request(`${path}?sig=${encodeURIComponent(sig)}`)).status).toBe(404);
+	});
+
+	it("a rule cannot be pointed at a connection whose preview adapter is switched off", async () => {
+		const h = build();
+		const cookie = await setupOwner(h);
+		const id = `con_${"a".repeat(24)}`;
+		const connection = { id, adapter: "linear", mailboxes: null, options: {} };
+		Object.assign(h.env, { WEBHOOKS: { idFromName: (n: string) => n, get: () => ({ getConnection: async () => connection }) } });
+		const rule = { name: "Support", conditions: [{ field: "subject", operator: "contains", value: "order" }], actions: [{ type: "create_ticket", value: id }] };
+		const res = await h.request(`/api/v1/mailboxes/${encodeURIComponent(SUPPORT)}/rules`, post(rule, { cookie }));
+		expect(res.status).toBe(422);
+		expect(await res.json()).toMatchObject({ code: "adapter_not_listed", error: expect.stringContaining("Linear") });
 	});
 
 	it("lists, counts, previews the stored message, approves exactly once and rejects", async () => {
@@ -445,6 +496,82 @@ describe("approvals routes", () => {
 		await h.settle();
 		const mailboxAudit = [...h.bucket.store.entries()].filter(([k]) => k.startsWith(`audit/${SUPPORT}/`)).map(([, v]) => JSON.parse(v).action);
 		expect(mailboxAudit).toEqual(expect.arrayContaining(["agent.send_held", "approval.approve", "approval.reject"]));
+	});
+
+	const noAnswer = () => {
+		throw new Error("Network connection lost.");
+	};
+	const refuse = () => {
+		throw Object.assign(new Error("Sender address not allowed"), { code: "E_SENDER_NOT_VERIFIED" });
+	};
+
+	it("approving says when it is not known whether the message was sent, and when it was refused", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		for (const [send, answer] of [
+			[noAnswer, { code: "send_unconfirmed", error: UNCONFIRMED_SEND_NOTICE, detail: expect.stringMatching(/^It is not known/) }],
+			[refuse, { error: expect.stringContaining("E_SENDER_NOT_VERIFIED") }],
+		] as const) {
+			const h = build({ send });
+			const cookie = await setupOwner(h);
+			const hermes = await token(h, cookie, "hermes", ["mail:read", "mail:send"]);
+			const res = await h.request(`${BASE}/${await holdViaRest(h, hermes.secret)}/approve`, post({}, { cookie }));
+			expect(res.status).toBe(502);
+			const body = (await res.json()) as { code?: string };
+			expect(body).toMatchObject(answer);
+			if (send === refuse) expect(body.code).toBeUndefined();
+			// Pressed again: decided already, and nothing about that is unknown.
+			const again = (await (await h.request(`${BASE}/${approvalsDo.listApprovals(h.ctx, { status: "all" })[0]!.id}/approve`, post({}, { cookie }))).json()) as { code?: string };
+			expect(again.code).not.toBe("send_unconfirmed");
+		}
+	});
+
+	it("an approval goes to its end although the browser goes away", async () => {
+		let answer!: () => void;
+		const h = build({ send: () => new Promise<void>((r) => (answer = r)) });
+		const cookie = await setupOwner(h);
+		const hermes = await token(h, cookie, "hermes", ["mail:read", "mail:send"]);
+		const id = await holdViaRest(h, hermes.secret);
+		await h.settle();
+		void h.request(`${BASE}/${id}/approve`, post({}, { cookie })).catch(() => null);
+		await vi.waitFor(() => expect(h.sent).toHaveLength(1));
+		// While the mail service is asked, the platform already holds the rest of the work.
+		const kept = Promise.all(h.pending.splice(0));
+		let done = false;
+		void kept.then(() => (done = true));
+		await new Promise((r) => setTimeout(r, 5));
+		expect(done).toBe(false);
+		answer();
+		await kept;
+		expect(approvalsDo.getApproval(h.ctx, id)?.status).toBe("sent");
+	});
+
+	it("several messages, the second one refused: says how far it got, and nothing is unknown", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		let n = 0;
+		const h = build({ send: () => (++n === 2 ? refuse() : undefined) });
+		const cookie = await setupOwner(h);
+		const hermes = await token(h, cookie, "hermes", ["mail:read", "mail:send"]);
+		const id = await holdViaRest(h, hermes.secret);
+		const held = approvalsDo.getApproval(h.ctx, id)!.payload as { batch: { messages: unknown[] } };
+		held.batch.messages = [1, 2, 3].map(() => held.batch.messages[0]);
+		h.ctx.storage.sql.exec(`UPDATE send_approvals SET payload = ? WHERE id = ?`, JSON.stringify(held), id);
+		const res = await h.request(`${BASE}/${id}/approve`, post({}, { cookie }));
+		expect(res.status).toBe(502);
+		const body = (await res.json()) as { code?: string; error: string };
+		expect(body.error).toMatch(/^1 of 3 sent, and the next one was refused: /);
+		expect(body.code).toBeUndefined();
+	});
+
+	it("a person is asked about a single message with no answer, not about bulk mail", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		for (const bulk of [false, true]) {
+			const h = build({ send: noAnswer });
+			const cookie = await setupOwner(h);
+			expect((await h.request(EMAILS, post({ ...message, ...(bulk ? { transactional: false } : {}) }, { cookie }))).status).toBe(202);
+			await h.settle();
+			expect(h.sent).toHaveLength(1);
+			expect(h.deliveries).toEqual([{ error: expect.stringMatching(/^It is not known/), unconfirmed: true, ...(bulk ? { ask: false } : {}) }]);
+		}
 	});
 
 	it("an edit is saved separately, re-verified, and approve sends the edited stored message", async () => {

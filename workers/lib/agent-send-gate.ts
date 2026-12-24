@@ -27,6 +27,7 @@ import {
 	type ApprovalKind,
 } from "../../shared/agent-send-policy";
 import { parseStoredMailboxSettings } from "../../shared/mailbox-settings";
+import { STOPPED_BY_REFUSAL } from "../../shared/send-errors";
 import { agentInboxKey, decideAgentSendPolicy, isAgentSendMode as isInboxSendMode, stricterSendMode } from "../../shared/agent-inboxes";
 import type { ApprovalRecord, ApprovalReviser, ClaimOutcome, FinishOutcome } from "../durableObject/approvals";
 import { newApprovalId } from "../durableObject/approvals";
@@ -181,7 +182,7 @@ async function hold(
 		reason: input.reason,
 		message:
 			input.reason === "injection_suspected"
-				? "Not sent yet. Content read in this session looked like it contained instructions, so this waits for the user's approval. Give the user approval_url to review it; do not retry."
+				? "Not sent yet. Mail read in this session looked like it contained instructions, or could not be fully checked for them, so this waits for the user's approval. Give the user approval_url to review it; do not retry."
 				: "Not sent yet. This mailbox requires the user to approve agent sends. Give the user approval_url: it opens this message in its conversation, where they approve or reject it. Do not retry or send it another way.",
 	};
 }
@@ -283,7 +284,7 @@ export async function approveHeld(input: ApproveInput): Promise<ApproveOutcome> 
 			// Ambiguous, or part of a batch already went: never retry.
 			outcome = {
 				status: "sent_unconfirmed",
-				error: sent.sentSoFar > 0 ? `${sent.sentSoFar} of ${payload.batch.messages.length} sent, then: ${sent.error}` : sent.error,
+				error: batchStopped(sent, payload.batch.messages.length),
 			};
 		}
 	} else {
@@ -314,6 +315,16 @@ export async function approveHeld(input: ApproveInput): Promise<ApproveOutcome> 
 
 	if (outcome.status === "sent") return { ok: true, approval: finished ?? claim.approval, result: outcome.result };
 	return { ok: false, status: 502, error: outcome.error, approval: finished };
+}
+
+/** Why a release ended without a clear answer; for several messages, how far it got. */
+function batchStopped(sent: { kind: "rejected" | "unconfirmed"; error: string; sentSoFar: number }, total: number): string {
+	if (total === 1) return sent.error;
+	const left = total - sent.sentSoFar - 1;
+	const rest = left > 0 ? ` The other ${left} ${left === 1 ? "was" : "were"} not tried.` : "";
+	return sent.kind === "unconfirmed"
+		? `${sent.sentSoFar} of ${total} sent, and one may have been. ${sent.error}${rest}`
+		: `${sent.sentSoFar} of ${total} sent, ${STOPPED_BY_REFUSAL} ${sent.error}${rest}`;
 }
 
 export async function rejectHeld(input: {

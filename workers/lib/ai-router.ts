@@ -69,7 +69,7 @@ import {
 	type AiProvidersFile,
 	type AiRole,
 } from "../../shared/ai-providers";
-import { WORKERS_AI_DEFAULTS } from "../../shared/workers-ai";
+import { INJECTION_FALLBACK_MODEL, isDecisionModel, WORKERS_AI_DEFAULTS, workersAiPick } from "../../shared/workers-ai";
 import type { AiFeature } from "../../shared/usage";
 import { devMockAi } from "./ai-dev-mock";
 import { getAiProvidersFile } from "./ai-providers-store";
@@ -93,6 +93,7 @@ export { AI_ROLES, type AiRole } from "../../shared/ai-providers";
 export {
 	AGENT_MODEL,
 	EXPECTS_REPLY_MODEL,
+	INJECTION_FALLBACK_MODEL,
 	INJECTION_SCANNER_MODEL,
 	SUMMARY_MODEL,
 	TRIAGE_MODEL,
@@ -168,6 +169,59 @@ export async function withTimeout<T>(role: AiRole, ms: number, run: (signal: Abo
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/**
+ * Roles that get a second call when the first has not answered after this long.
+ * Workers AI now and then never answers a call that normally takes about a
+ * second whatever the prompt size (measured on the scanner's fallback model,
+ * 2026-12-22: at most 1.8 s for 1,000 to 150,000 characters).
+ */
+const SECOND_CALL_AFTER_MS: Partial<Record<AiRole, number>> = { injection_scanner: 6_000 };
+
+/**
+ * `withTimeout`, with a second call for the roles in `SECOND_CALL_AFTER_MS`.
+ * Both share the role's one timeout and the first answer wins, so a call that
+ * is only slow still counts. An error is not retried; once both calls are
+ * open, one failing leaves the other to answer.
+ */
+async function withSecondCall<T>(
+	role: AiRole,
+	ms: number,
+	run: (signal: AbortSignal) => Promise<T>,
+	onExtraCall?: () => void,
+	after: number | undefined = SECOND_CALL_AFTER_MS[role],
+): Promise<T> {
+	if (after === undefined || after >= ms) return withTimeout(role, ms, run);
+	return withTimeout(
+		role,
+		ms,
+		(signal) =>
+			new Promise<T>((resolve, reject) => {
+				let open = 0;
+				const call = () => {
+					open++;
+					// In an async function, so a call that throws at once settles like any other.
+					(async () => run(signal))().then(
+						(answer) => {
+							clearTimeout(timer);
+							resolve(answer);
+						},
+						(e) => {
+							open--;
+							if (open > 0) return;
+							clearTimeout(timer);
+							reject(e);
+						},
+					);
+				};
+				const timer = setTimeout(() => {
+					onExtraCall?.();
+					call();
+				}, after);
+				call();
+			}),
+	);
 }
 
 function totalTimeoutMs(role: AiRole): number {
@@ -265,6 +319,20 @@ export interface TextRequest {
 	 * rejects the parameter.
 	 */
 	reasoning?: "none";
+	/** Less than the role's timeout, for a caller that has already spent part of it. */
+	timeoutMs?: number;
+	/** Called when a second call starts beside a stalled one (`SECOND_CALL_AFTER_MS`), for a caller with a budget. */
+	onExtraCall?: () => void;
+}
+
+/** Yes/no questions about one text, for a decision model. */
+export interface DecisionRequest {
+	state: string;
+	questions: Readonly<Record<string, string>>;
+	timeoutMs: number;
+	/** A second call starts beside the first when it has not answered after this long. */
+	secondCallAfterMs: number;
+	onExtraCall?: () => void;
 }
 
 export interface JsonRequest extends TextRequest {
@@ -304,6 +372,16 @@ export interface ResolvedModel {
 	feature: AiFeature;
 	text(req: TextRequest): Promise<string | null>;
 	json(req: JsonRequest): Promise<unknown>;
+	/** The probability of a yes per question. Only on a Workers AI decision model, which has no other call style. */
+	decide?(req: DecisionRequest): Promise<Record<string, number>>;
+	/** The chat model to ask when a decision model fails. */
+	standIn?(): ResolvedModel;
+	/**
+	 * Only for the injection scanner on a gateway, with the admin's fallback on:
+	 * the model to check with when the gateway call fails. The scanner switches
+	 * itself, because its Workers AI model is not asked the way a gateway is.
+	 */
+	scanFallback?: ResolvedModel;
 	embed(texts: string[]): Promise<number[][]>;
 	/** The AI SDK model, for calls with tools. */
 	languageModel(): LanguageModelV4;
@@ -318,12 +396,28 @@ export interface ResolvedModel {
 // ── Workers AI response parsing ────────────────────────────────────
 
 /** Text out of either Workers AI response shape (`{response}` or chat completions). */
-export function responseText(result: unknown): string | null {
+export function responseText(result: unknown, options: { scalars?: boolean } = {}): string | null {
 	if (!result || typeof result !== "object") return typeof result === "string" ? result : null;
 	const r = result as { response?: unknown; choices?: { message?: { content?: unknown } }[] };
 	if (typeof r.response === "string") return r.response;
+	// Workers AI parses an answer that is valid JSON, so a short one can arrive as
+	// a number or a boolean. Only for callers that compare it: a long number has
+	// lost digits by then.
+	if (options.scalars && (typeof r.response === "number" || typeof r.response === "boolean")) return String(r.response);
 	const content = r.choices?.[0]?.message?.content;
 	return typeof content === "string" ? content : null;
+}
+
+/** A decision model's answers. Throws unless every question has a probability from 0 to 1. */
+export function probabilities(result: unknown, ids: readonly string[]): Record<string, number> {
+	const answers = (result as { answers?: Record<string, { noul?: unknown } | null> | null } | null)?.answers;
+	return Object.fromEntries(
+		ids.map((id) => {
+			const p = answers?.[id]?.noul;
+			if (typeof p !== "number" || !(p >= 0 && p <= 1)) throw new Error("the decision model gave no usable answer");
+			return [id, p];
+		}),
+	);
 }
 
 /**
@@ -410,8 +504,23 @@ function workersAiModel(
 				}
 				return responseText(result);
 			}
-			return responseText(await withTimeout(role, ms, (s) => run(chatBody(req), s)));
+			const limit = Math.min(ms, req.timeoutMs ?? ms);
+			return responseText(await withSecondCall(role, limit, (s) => run(chatBody(req), s), req.onExtraCall), { scalars: role === "injection_scanner" });
 		},
+		...(isDecisionModel(modelId)
+			? {
+					async decide(req: DecisionRequest) {
+						const body = {
+							model: modelId.slice(modelId.lastIndexOf("/") + 1),
+							state: req.state,
+							questions: Object.fromEntries(Object.entries(req.questions).map(([id, instructions]) => [id, { type: "noul", instructions }])),
+						};
+						const result = await withSecondCall(role, Math.min(ms, req.timeoutMs), (s) => run(body, s), req.onExtraCall, req.secondCallAfterMs);
+						return probabilities(result, Object.keys(req.questions));
+					},
+					standIn: () => workersAiModel(env, role, INJECTION_FALLBACK_MODEL, reason, feature, recorder, opts),
+				}
+			: {}),
 		async json(req) {
 			const result = await withTimeout(role, ms, (s) =>
 				run(chatBody(req, { response_format: { type: "json_schema", json_schema: req.schema } }), s),
@@ -766,7 +875,7 @@ export function workersAiModelFor(
 	if (WORKERS_AI_PINNED_ROLES.includes(role)) return WORKERS_AI_DEFAULTS[role];
 	const explicit = override?.trim();
 	if (explicit) return explicit;
-	const picked = picks?.[role]?.trim();
+	const picked = workersAiPick(role, picks);
 	if (picked) return picked;
 	if (role === "summary") {
 		const fromCaller = fallback?.trim();
@@ -870,11 +979,12 @@ export async function resolveModel(env: RouterEnv, role: AiRole, opts: ResolveOp
 	const config =
 		opts.config !== undefined ? opts.config : await getAiProvidersFile(env.BUCKET as Pick<R2Bucket, "get"> | undefined);
 	const picks = config?.workersAi?.models ?? null;
+	const waiModelId = workersAiModelFor(env, role, opts.workersAiModel, picks, opts.workersAiFallbackModel);
 	const wai = (reason: ResolveReason, fallback = false) =>
 		workersAiModel(
 			env,
 			role,
-			workersAiModelFor(env, role, opts.workersAiModel, picks, opts.workersAiFallbackModel),
+			waiModelId,
 			reason,
 			feature,
 			recorder,
@@ -946,7 +1056,9 @@ export async function resolveModel(env: RouterEnv, role: AiRole, opts: ResolveOp
 	}
 	if (role === "embeddings" && !factory.embeddingModel) return unusable("this gateway has no embeddings API", modelId);
 
-	return gatewayModel(role, provider, modelId, factory, feature, {
+	const fallback = canFallBack ? wai("default", true) : null;
+	const scanner = role === "injection_scanner";
+	const routed = gatewayModel(role, provider, modelId, factory, feature, {
 		recorder,
 		breaker: opts.breaker ?? aiBreaker,
 		flags: opts.flags !== undefined ? opts.flags : r2BreakerFlags(env.BUCKET as Pick<R2Bucket, "get" | "put"> | undefined),
@@ -955,9 +1067,10 @@ export async function resolveModel(env: RouterEnv, role: AiRole, opts: ResolveOp
 		// A call-time fallback would stamp the index as the gateway model and
 		// write Workers AI vectors into it. Leave embedding work queued instead;
 		// search already falls back to full-text on an embedding error.
-		fallback: canFallBack ? wai("default", true) : null,
+		fallback: scanner ? null : fallback,
 		pricing: model?.pricing ?? null,
 	});
+	return scanner && fallback ? { ...routed, scanFallback: fallback } : routed;
 }
 
 /**

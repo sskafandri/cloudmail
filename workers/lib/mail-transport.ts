@@ -46,6 +46,8 @@
 import { authSecret } from "../auth/config";
 import type { AuthStoreApi } from "../auth/types";
 import { SendValidationError, validateOutgoingMessage } from "../../shared/send-validation";
+import { sendErrorCode } from "../../shared/send-errors";
+import { markHandedOver } from "./provider-send";
 import { sendingDomainOf } from "../../shared/suppressions";
 import type { SendingProvider } from "../../shared/ses-sending";
 import { openResendKey, openSesSecret, type DomainSendingRecord } from "./domain-sending-store";
@@ -198,8 +200,22 @@ export class CloudflareTransport implements MailTransport {
 				...(att.contentId ? { contentId: att.contentId } : {}),
 			}));
 		}
-		const result = await this.binding.send(out as any);
-		return { messageId: result.messageId };
+		let result: { messageId?: string } | undefined;
+		try {
+			result = await this.binding.send(out as any);
+		} catch (e) {
+			// The binding's complaint about its argument (a `TypeError` with no
+			// code, per Cloudflare's reference): nothing was taken.
+			if (e instanceof TypeError && !sendErrorCode(e)) {
+				throw Object.assign(new Error(e.message || "The message was rejected as malformed."), { code: "E_VALIDATION_ERROR" });
+			}
+			// Anything else came from the call itself. Whether the message was
+			// taken first is decided by its code, or the lack of one.
+			throw markHandedOver(e);
+		}
+		// Accepted. An answer with no id (the local stand-in gives none) is
+		// still an accepted message, not an error.
+		return { messageId: result?.messageId ?? "" };
 	}
 }
 
@@ -291,8 +307,7 @@ async function lookup(store: TransportStoreApi, hostname: string): Promise<Domai
 	}
 }
 
-async function openSecret(env: MailEnv, store: TransportStoreApi, record: DomainSendingRecord): Promise<string | null> {
-	const keyMaterial = await authSecret(env, store);
+async function openSecret(keyMaterial: string, record: DomainSendingRecord): Promise<string | null> {
 	if (record.provider === "ses") return record.secretEnc ? openSesSecret(record.secretEnc, keyMaterial, record.hostname) : null;
 	if (record.provider === "resend") {
 		return record.resendKeyEnc ? openResendKey(record.resendKeyEnc, keyMaterial, record.hostname) : null;
@@ -322,12 +337,7 @@ async function readSettings(
 			console.error(`Sending settings refresh for ${hostname} failed; using the cached value:`, (e as Error).message);
 			return cached;
 		}
-		throw new TransportError(
-			"E_PROVIDER_LOOKUP_FAILED",
-			`Couldn't read the sending settings for ${hostname}, so the message was not sent. Try again shortly.`,
-			"cloudflare",
-			hostname,
-		);
+		throw lookupFailed(hostname);
 	}
 	if (!record || record.provider === "cloudflare") {
 		const entry = { record, secret: null, decryptFailed: false, readAt: now };
@@ -339,16 +349,34 @@ async function readSettings(
 		cache.set(hostname, entry);
 		return entry;
 	}
+	// A key that could not be read says nothing about the settings: it can be
+	// read the next time, so this is not kept, and not called a wrong key.
+	let keyMaterial: string;
+	try {
+		keyMaterial = await authSecret(env, store);
+	} catch (e) {
+		console.error(`Reading the encryption key for ${hostname}'s sending settings failed:`, (e as Error).message);
+		throw lookupFailed(hostname);
+	}
 	let secret: string | null = null;
 	let decryptFailed = false;
 	try {
-		secret = await openSecret(env, store, record);
+		secret = await openSecret(keyMaterial, record);
 	} catch {
 		decryptFailed = true;
 	}
 	const entry = { record, secret, decryptFailed, readAt: now };
 	cache.set(hostname, entry);
 	return entry;
+}
+
+function lookupFailed(hostname: string): TransportError {
+	return new TransportError(
+		"E_PROVIDER_LOOKUP_FAILED",
+		`Couldn't read the sending settings for ${hostname}, so the message was not sent. Try again shortly.`,
+		"cloudflare",
+		hostname,
+	);
 }
 
 function notConfigured(hostname: string, provider: SendingProvider, what: string): TransportError {

@@ -13,7 +13,9 @@
  * network errors and timeouts. Still failing after that is
  * `E_RESEND_UNCONFIRMED`, as is `409 invalid_idempotent_request` (an earlier
  * request with this key was processed). Quota errors and every other 4xx are
- * definite rejections (`E_RESEND_*`).
+ * definite rejections (`E_RESEND_*`), and so is `E_RESEND_RATE_LIMITED`, when
+ * every try was only told to slow down. A rejection after a try that may have
+ * been taken is unconfirmed all the same: it says nothing about that try.
  *
  * The API key is a private field and only ever goes into the Authorization
  * header of the request.
@@ -27,6 +29,7 @@ import {
 	ProviderSendError,
 	backoffMs,
 	fetchWithTimeout,
+	textInTime,
 	formatAddress,
 	formatAddressList,
 	newSendTag,
@@ -145,6 +148,8 @@ export function classifyResendResponse(status: number, name: string, message: st
 	if (status === 422 && name === "invalid_attachment") {
 		return { kind: "rejected", code: "E_RESEND_INVALID_ATTACHMENT", message: `Resend refused an attachment${detail}` };
 	}
+	// It gave up waiting for the request. The key makes another try safe.
+	if (status === 408) return { kind: "retry", retryAfterMs: ra };
 	if (status >= 400) {
 		return { kind: "rejected", code: "E_RESEND_REJECTED", message: `Resend refused the message (${status}${name ? `, ${name}` : ""})${detail}` };
 	}
@@ -184,10 +189,20 @@ export class ResendTransport implements MailTransport {
 				status,
 			);
 
+		// Whether some try so far may have been taken: it got no answer, a server
+		// error, or "that request is still being worked on". Being told to slow
+		// down is not that. A refusal of a later try says nothing about it.
+		let maybeTaken = false;
+		const endsAt = providerSendDeps.now() + providerSendDeps.totalMs;
 		for (let attempt = 0; ; attempt++) {
 			const retry = async (retryAfterMs: number | null, status: number | null): Promise<void> => {
-				if (attempt >= providerSendDeps.maxRetries) throw unconfirmed(status);
+				if (status !== 429) maybeTaken = true;
 				const wait = retryAfterMs !== null && retryAfterMs <= 5000 ? retryAfterMs : backoffMs(attempt);
+				// Another try needs a second at least to be worth it.
+				if (attempt >= providerSendDeps.maxRetries || providerSendDeps.now() + wait + 1000 > endsAt) {
+					if (maybeTaken) throw unconfirmed(status);
+					throw fail("E_RESEND_RATE_LIMITED", "Resend is limiting this account's sending rate. The message was not sent; try again shortly.", status);
+				}
 				await providerSendDeps.sleep(wait);
 			};
 			let res: Response;
@@ -201,7 +216,7 @@ export class ResendTransport implements MailTransport {
 						"idempotency-key": idempotencyKey,
 					},
 					body: payload,
-				});
+				}, Math.min(providerSendDeps.timeoutMs, Math.max(1000, endsAt - providerSendDeps.now())));
 			} catch {
 				// Network error or timeout: the key makes a replay safe.
 				await retry(null, null);
@@ -209,7 +224,7 @@ export class ResendTransport implements MailTransport {
 			}
 			let body: Record<string, unknown> = {};
 			try {
-				const text = await res.text();
+				const text = await textInTime(res, Math.max(1000, endsAt - providerSendDeps.now()));
 				body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
 			} catch {
 				body = {};
@@ -229,6 +244,9 @@ export class ResendTransport implements MailTransport {
 				continue;
 			}
 			if (verdict.kind === "unconfirmed") throw fail("E_RESEND_UNCONFIRMED", verdict.message, res.status);
+			if (maybeTaken) {
+				throw fail("E_RESEND_UNCONFIRMED", `Resend didn't answer the first try, which may have been sent, and refused the next one. ${verdict.message}`, res.status);
+			}
 			throw fail(verdict.code, verdict.message, res.status);
 		}
 	}
