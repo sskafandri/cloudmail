@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Cloudflare, Inc. Licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt).
 // This file has been modified. This file as a whole is licensed under the Fair Core License (LICENSE).
 
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import api from "~/services/api";
+import { showToast } from "~/lib/toast";
+import { alreadyHandled, unconfirmedActionError } from "~/lib/unconfirmed-sends";
 import { queryKeys } from "./keys";
 
 /**
@@ -46,11 +48,13 @@ export function useScheduleEmail() {
 		mutationFn: ({
 			mailboxId,
 			email,
+			idempotencyKey,
 		}: {
 			mailboxId: string;
 			email: Record<string, unknown> &
 				({ send_at: string } | { delay_seconds: number });
-		}) => api.scheduleEmail(mailboxId, email),
+			idempotencyKey?: string;
+		}) => api.scheduleEmail(mailboxId, email, idempotencyKey),
 		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
 	});
 }
@@ -86,32 +90,94 @@ export function useSendScheduledNow() {
 	return useMutation({
 		mutationFn: ({ mailboxId, emailId }: { mailboxId: string; emailId: string }) =>
 			api.sendScheduledNow(mailboxId, emailId),
-		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
+		// Also on an error: a refused message has moved to Drafts, and the lists
+		// would otherwise go on showing it in Scheduled.
+		onSettled: (_data, _error, { mailboxId }) => invalidate(mailboxId),
 	});
 }
 
 /**
- * Deliver a message straight away, with no queue and no undo window.
+ * Sends whose provider gave no clear answer, so it is not known whether they
+ * went out. They wait, on the server, until a person chooses.
  *
- * The path taken when the user has turned the send delay off. It lives beside the
- * scheduled mutations rather than in `queries/emails.ts` because it is the third
- * arm of one decision — queue it, queue-then-flush it, or send it — and splitting
- * them across modules is how the invalidation sets drift apart.
- *
- * Invalidated identically to the queued paths: a message that never enters
- * Scheduled still changes Sent and the folder counts, and the schedule list is
- * cheap to refetch and wrong to leave stale.
+ * `expected` is the count from the mailbox's state poll: the list is fetched
+ * only while there is something to show, again whenever the count moves, and
+ * (through the live-update invalidation of this key) whenever anything in the
+ * mailbox changes, so a notice never keeps showing a message that has since
+ * been dealt with on another device.
  */
-export function useSendEmail() {
-	const invalidate = useInvalidateScheduleData();
-	return useMutation({
-		mutationFn: ({
-			mailboxId,
-			email,
-		}: {
-			mailboxId: string;
-			email: Record<string, unknown>;
-		}) => api.sendEmail(mailboxId, email),
-		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
+export function useUnconfirmedSends(mailboxId: string | undefined, expected: number) {
+	return useQuery({
+		queryKey: [...queryKeys.scheduledSends.list(mailboxId ?? ""), "unconfirmed", expected] as const,
+		queryFn: ({ signal }) => api.listUnconfirmedSends(mailboxId!, { signal }),
+		enabled: !!mailboxId && expected > 0,
+		// Coming back to a mailbox asks again: another device may have dealt with
+		// one of them and added another, with the count unchanged.
+		staleTime: 0,
 	});
+}
+
+/** Sends given up on lately that nobody has dealt with; `expected` as in {@link useUnconfirmedSends}. */
+export function useFailedSends(mailboxId: string | undefined, expected: number) {
+	return useQuery({
+		queryKey: [...queryKeys.scheduledSends.list(mailboxId ?? ""), "failed", expected] as const,
+		queryFn: ({ signal }) => api.listFailedSends(mailboxId!, { signal }),
+		enabled: !!mailboxId && expected > 0,
+		staleTime: 0,
+	});
+}
+
+/** End the notice for one of them. The message stays in Drafts. */
+export function useDismissFailedSend() {
+	const invalidate = useInvalidateScheduleData();
+	const qc = useQueryClient();
+	return useMutation({
+		mutationFn: ({ mailboxId, emailId }: { mailboxId: string; emailId: string }) => api.cancelScheduledSend(mailboxId, emailId),
+		onError: () => showToast({ kind: "error", message: "That could not be dismissed. Try again." }),
+		onSettled: (_data, _error, { mailboxId }) => {
+			invalidate(mailboxId);
+			qc.invalidateQueries({ queryKey: ["mailbox-state", mailboxId] });
+		},
+	});
+}
+
+/**
+ * The toasts live here, not at the call site: the notice's row can leave the
+ * screen while the request is still in flight (the count drops the moment
+ * the send is claimed), and a callback passed to `mutate()` is not run after
+ * its component is gone.
+ */
+function useSettleUnconfirmed(
+	action: (mailboxId: string, emailId: string, attempts: number) => Promise<{ status: string }>,
+	words: { done: string; failed: string },
+) {
+	const invalidate = useInvalidateScheduleData();
+	const qc = useQueryClient();
+	return useMutation({
+		mutationFn: ({ mailboxId, emailId, attempts }: { mailboxId: string; emailId: string; attempts: number }) =>
+			action(mailboxId, emailId, attempts),
+		onSuccess: () => showToast({ kind: "success", message: words.done }),
+		onError: (error) =>
+			showToast({
+				// Someone else already acted (another device, a second click): done, not an error.
+				kind: alreadyHandled(error) ? "success" : "error",
+				message: unconfirmedActionError(error, words.failed),
+			}),
+		// Also on an error: "already dealt with" and "still not known" both
+		// change what the list should show.
+		onSettled: (_data, _error, { mailboxId }) => {
+			invalidate(mailboxId);
+			qc.invalidateQueries({ queryKey: ["mailbox-state", mailboxId] });
+		},
+	});
+}
+
+/** Send an unconfirmed message once more. The server sends it once, whoever asks twice. */
+export function useSendUnconfirmedAgain() {
+	return useSettleUnconfirmed(api.sendUnconfirmedAgain, { done: "Message sent.", failed: "The message could not be sent again." });
+}
+
+/** Record that an unconfirmed message did arrive. */
+export function useMarkUnconfirmedSent() {
+	return useSettleUnconfirmed(api.markUnconfirmedSent, { done: "Marked as sent.", failed: "That could not be saved." });
 }

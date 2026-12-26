@@ -5,6 +5,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import SafeMarkdown from "~/components/SafeMarkdown";
 import {
+  AlertTriangle,
   Send,
   Trash2,
   User,
@@ -33,6 +34,7 @@ import {
   hasEditableDraft,
 } from "~/lib/agent-draft";
 import { showToast } from "~/lib/toast";
+import { useEditDraft } from "~/hooks/useEditDraft";
 import { queryKeys } from "~/queries/keys";
 import api, { ApiError } from "~/services/api";
 import type { Email } from "~/types";
@@ -44,6 +46,7 @@ import {
   groupAgentLog,
   type AutoRun,
 } from "../../shared/agent-log";
+import { assistantErrorText } from "../../shared/ai-gateway-failure";
 
 /** Items rendered before "Show earlier"; long logs were most of the open cost. */
 const VISIBLE_ITEMS = 30;
@@ -260,14 +263,14 @@ function AgentChatConnected({
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [inputValue, setInputValue] = useState("");
-  const { startCompose } = useUIStore();
+  const editDraft = useEditDraft(mailboxId);
   const queryClient = useQueryClient();
 
   const [confirmClear, setConfirmClear] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
   const agent = useAgent({ agent: "EmailAgent", name: mailboxId });
-  const { messages, sendMessage, status, clearHistory, stop } = useAgentChat({
+  const { messages, sendMessage, status, clearHistory, stop, error } = useAgentChat({
     agent,
     // Reuse the fetch the panel started alongside the module import.
     getInitialMessages: ({ url }) =>
@@ -294,7 +297,7 @@ function AgentChatConnected({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, error]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -323,41 +326,9 @@ function AgentChatConnected({
     // The button is only rendered when there is a draft, so this is a guard
     // against a race with a still-streaming message rather than a real case.
     if (!draftId) return;
-
-    let draft: Email;
-    try {
-      draft = await queryClient.fetchQuery({
-        queryKey: queryKeys.emails.detail(mailboxId, draftId),
-        queryFn: () => api.getEmail(mailboxId, draftId) as Promise<Email>,
-      });
-    } catch (error) {
-      // Always logged: a draft that will not open is otherwise invisible to
-      // anyone debugging it, because the toast below deliberately says nothing
-      // about the cause.
-      console.error(`Failed to open draft ${draftId}:`, error);
-
-      // A 404 is the expected case — the operator deleted the draft from the
-      // Drafts folder before clicking through. Anything else (a timeout, an
-      // expired Access session, a 500) is not the draft's fault, and telling
-      // someone it is gone would send them looking for the wrong problem.
-      const isMissing = error instanceof ApiError && error.status === 404;
-
-      showToast({
-        kind: "error",
-        message: isMissing
-          ? "That draft is no longer available."
-          : "Could not open that draft. Please try again.",
-      });
-      return;
-    }
-
     // Mirrors MessageView's draft handling: a reply keeps its parent so the
     // composer can thread it, a standalone draft opens as a new message.
-    if (draft.in_reply_to) {
-      startCompose({ mode: "reply", draftEmail: draft });
-    } else {
-      startCompose({ mode: "new", draftEmail: draft });
-    }
+    await editDraft(draftId, (draft) => ({ mode: draft.in_reply_to ? "reply" : "new", draftEmail: draft }));
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -491,6 +462,17 @@ function AgentChatConnected({
                   </span>
                 </div>
               </div>
+            )}
+            {error && !isStreaming && (
+              <p
+                role="alert"
+                className="flex items-start gap-2 rounded-lg bg-warning-bg px-3 py-2 text-xs text-warning-text ring-1 ring-warning-border"
+              >
+                <AlertTriangle size={13} className="mt-px shrink-0" aria-hidden />
+                <span className="min-w-0 break-words">
+                  {assistantErrorText(error.message)}
+                </span>
+              </p>
             )}
           </div>
         )}

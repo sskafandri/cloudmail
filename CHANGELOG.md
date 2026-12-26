@@ -28,6 +28,249 @@ a change to what a licence covers.
 
 ## Unreleased
 
+## 1.35.0 - 2026-12-26
+
+### Added
+
+- **The app says when your AI gateway fails, and why.** Settings → System status
+  checks the active gateway: whether it refuses the key, can't be reached, doesn't
+  offer the model you chose, or is over its limit, with what to do about it.
+  Settings → AI providers shows the same reason next to the gateway. Before, a
+  refused key could go unnoticed for days, because most features kept working on
+  Workers AI.
+
+### Changed
+
+- The tools that build and deploy the app are updated to versions without known
+  security problems (wrangler, the Cloudflare plugin for Vite, the test tools).
+  None of them runs in the deployed app. If you deploy from your own computer, you
+  need Node.js 22.19 or newer; Cloudflare's builds and the update workflow have it.
+
+### Fixed
+
+- **Edit on a message that waits for approval** could replace the whole app with
+  "Something went wrong". It happened mostly on the first edit after the page
+  was opened.
+- When the editor, the compose window or the agent can't be loaded, for example
+  after an update while the tab was open, only that part says so and offers a
+  reload. The rest of the page stays as it is, and a text can still be read and
+  changed as HTML.
+- The error page keeps the dark theme.
+- The assistant tells you why it can't answer when the AI gateway refuses its key,
+  can't be reached or is paused. Before, it stopped without a useful message.
+- A new key for an AI gateway is used within half a minute. Before, a gateway
+  that had refused the old key could stay paused for up to 5 more minutes.
+
+## 1.34.1 - 2026-12-25
+
+### Changed
+
+- Requests to sign in, and others that work without signing in, are refused when
+  they are too large, without being read to the end.
+
+## 1.34.0 - 2026-12-25
+
+This release is about sending. Messages no longer go out twice or fail without
+you noticing.
+
+### Added
+
+- **A notice when it is not known whether a message was sent.** If the mail
+  service gives no clear answer, a scheduled message, or one sent after the undo
+  delay, is no longer sent again by itself: it could arrive twice. The mailbox
+  says "We don't know if this message was sent" and offers "Send again" and "It
+  was sent". Older messages that never got an answer show it too, and so do
+  messages sent from a phone, over the API, by an agent, or by approving an
+  agent's draft.
+- **A notice when a message couldn't be sent.** When a message is refused after
+  you have closed it, the mailbox shows the reason and a button that opens the
+  draft. Before, only a small icon in Drafts told you.
+- Webhooks: a new event, `message.delivery_unconfirmed`, for messages whose
+  outcome is not known. Don't send again automatically when you get it. An
+  endpoint hears it only after you add it. Webhook settings point out the
+  endpoints that listen for failed sends but not for this one, with a button that
+  adds it.
+
+### Changed
+
+- **Webhooks:** `message.delivery_failed` is no longer sent when it isn't known
+  whether a message went out; `message.delivery_unconfirmed` is. If a program of
+  yours acts on failed sends, add the new event to its endpoint.
+- **API: the state of a scheduled send** (`status` in `GET …/scheduled-sends`):
+  `failed` means refused for good, with the message in Drafts. `pending` with
+  `attempts` above 0 means refused for now, and it will be tried again.
+  `unconfirmed` means that it is not known. Until now only Resend and Amazon SES
+  used it; now it can come with Cloudflare sending too.
+- **API: "Send now"** (`POST …/scheduled-sends/{id}/send-now`) says which it is
+  in `code`, with status 502: `send_failed`, `send_will_retry` (don't send it a
+  second time) or `send_unconfirmed`. A message that was given up on before
+  answers 409 `not_sent`.
+- **API: a message sent with the send, reply or forward calls** whose outcome is
+  not known has `delivery_status: queued` with the reason in `delivery_error`,
+  and an `unconfirmed` entry in `GET …/scheduled-sends`. With Cloudflare sending
+  it was `failed` before.
+- **API: a repeat of a request to queue a message**, with the same
+  `Idempotency-Key`, never sends a message that was undone or cancelled
+  meanwhile. It gets the first answer again or, when that was lost, 409
+  `send_cancelled`.
+- **API: approving a held message** answers 502 with `code: send_unconfirmed`
+  when it is not known whether it was sent. The approval ends as
+  `sent_unconfirmed`, as before.
+- A message that can't be sent as it is (for example an address that isn't set up
+  for sending, a file that is too large, or a blocked recipient) goes back to
+  Drafts at once and tells you why. Before, it was tried three times over
+  several minutes first. Rate limits and other passing problems are still tried
+  again, and the app says that the message is waiting.
+- A scheduled message found more than a day after its time is moved to Drafts
+  with a note instead of being sent late.
+- CLI: webhooks can be set to `message.reply_received` and `followup.due`, and the
+  list says "all" only for an endpoint that has every event.
+
+### Fixed
+
+- Drafts:
+  - Pressing Send while the message was still being saved as a draft could leave
+    a copy in Drafts, where it could be sent a second time. The same could bring
+    back a message you had discarded.
+  - When you clicked Compose, or opened another draft, while still writing, the
+    words typed since the last automatic save were lost. They are now saved in
+    the draft you were writing.
+  - Going to another page, such as Calendar, while writing now closes the message
+    and keeps it in Drafts. Before, it came back empty, or as it was before your
+    last changes.
+  - Editing a draft again right after closing it opens it with your last changes.
+    Before, it could open an older version and save that over the newer one.
+  - A draft that could not be saved offers "Try again" instead of losing the
+    words.
+- Sending and undo:
+  - With the undo delay switched off, a reply left its conversation and the draft
+    of a sent message stayed in Drafts. Both are fixed.
+  - "Undo" and "Send now" say what happened. Both did their work, but the notice
+    never came.
+  - When the connection drops while you press Send, pressing it again sends the
+    message once, not twice, and tells you what became of the first try.
+  - A reply that failed and is opened again from Drafts keeps the address it was
+    written from. Before, it changed to the mailbox's own address.
+  - If sending fails after you have moved on to another message, a notice says so
+    and that the message is in Drafts. Before, the error appeared in the window
+    of the other message.
+- Messages that could go out more than once:
+  - A step of a sequence is no longer sent again when the mail service gave no
+    clear answer. It could repeat every five minutes until one came. That
+    person's sequence now stops, and the copy in Sent says that it is not known
+    whether it went out. It stays stopped, also after "It was sent": to begin
+    again, enroll the person again.
+  - The same for a message that a rule forwards: it could go out up to four
+    times.
+- Scheduled mail, snoozed mail and reminders start again by themselves if a
+  mailbox's timer got stuck.
+- Approving an agent's message tells you when it is not known whether it was
+  sent. Before, it could say "Try sending again", and with Cloudflare sending no
+  copy was in Sent. The same for a message that an agent sends by itself: it is
+  now in Sent before the mail service is asked.
+- Resend and Amazon SES: a bounce reported before the send had finished is no
+  longer shown as sent. When Resend doesn't answer and then refuses a second
+  try, the message counts as unknown, not as not sent.
+- Mail from the web app now always has a plain-text version beside the formatted
+  one.
+
+## 1.33.1 - 2026-12-23
+
+### Security
+
+- **The check for hidden instructions in mail finds much more.** cloudmail
+  checks mail for text that tries to steer AI. That check now uses a model made
+  for such decisions, and it was tested on long messages and in several
+  languages. If you use your own AI gateway or chose a model for this check,
+  nothing changes until you switch: Settings → AI providers has the choice, and
+  System status tells you about it. If the new model can't be reached, the
+  earlier one stands in, and mail that agents send over MCP after reading a
+  message waits for your approval. No check finds everything, so keep approval
+  on for mail that agents send.
+- Automatic drafts and the assistant read at most 50,000 characters of a message
+  or conversation.
+
+### Changed
+
+- **The assistant opens an email again before it talks about it.** Emails it
+  answered by itself, and emails it read earlier in the chat, used to stay in
+  its chat history as text. Now it keeps only their IDs and a few details such
+  as the date, and reads the email when you ask about one. The same goes for
+  drafts it wrote. This also keeps the emails themselves out of later turns.
+  Your view of the chat stays the same.
+
+### Fixed
+
+- `cloudmail draft list` shows your drafts again. It asked for a folder that does
+  not exist, so it always said there were none. `cloudmail schema` names the
+  folder correctly too.
+- "Quoted text" in a reply, or a message you opened, could sometimes show as an
+  empty box in Chrome, Edge and other browsers built on Chromium. Mail you sent
+  was not affected: it always had the quote.
+
+## 1.33.0 - 2026-12-23
+
+### Added
+
+- **Open a GitHub issue from an email.** A new integration, GitHub Issues,
+  and a new rule action, "Create ticket" (`create_ticket:<connection-id>`).
+  A new conversation opens one issue in the repository you pick, and each
+  reply to it is added to that issue as a comment. Copies of a group message
+  make one issue, not one per member. If GitHub does not answer clearly
+  whether it made an issue, CloudMail looks for it before trying again. If it
+  has no way to tell, the ticket fails and asks you to look in the repository
+  before you press Retry. An issue's replies stay in the repository it was
+  opened in, even if you point the connection at another one later. After a
+  year with no new mail in a conversation, a later reply opens a new issue.
+  Install it under Settings →
+  Integrations, then connect a repository with a fine-grained access token
+  that can read and write its issues. "Test" only checks the token and the
+  repository; it opens nothing, and it warns when the repository is public
+  or the token cannot set labels.
+- "Create ticket" never acts on automated mail, mailing lists or mail from
+  GitHub, Linear, Jira and Zendesk, whatever the rule's own "Unless"
+  conditions say, so a ticket system's email cannot open a ticket of its own.
+  The action works on rules for received mail and replies, not on rules for
+  sent, bounced or opened mail.
+- `GET /api/v1/connections/{id}/tickets` lists a connection's recent tickets,
+  and `POST /api/v1/connections/{id}/tickets/{ticketId}/retry` tries a failed
+  one again. Also in the app (Recent tickets), the CLI
+  (`cloudmail connection tickets` and `retry-ticket`, `--repo` on
+  `connection create`), the SDKs and the MCP tools `list_connection_tickets`
+  and `retry_ticket`.
+- A Linear adapter is built but not yet enabled. It is turned on once it has been
+  checked against the real service.
+- If you go back to 1.32.1 after this release, your mail, your other rules and
+  your chat connections keep working. No tickets are opened while you are on
+  1.32.1, and mail that arrives in that time gets no ticket or comment later.
+  Your GitHub connection is listed as Discord there; leave it as it is. After
+  you update again it works as before, and new replies reach their issues.
+
+### Fixed
+
+- An image written with no space before its next attribute
+  (`src="cid:logo"alt="Logo"`) keeps its description in the reader.
+- The daily AI limit for labelling now counts an injection check that had to be
+  asked a second time.
+
+### Changed
+
+- The library that finds a message's own images (parse5) and the build and test
+  tools (Vite, Vitest, PostCSS, Babel and others) move to versions with
+  published fixes, where a compatible one exists.
+
+## 1.32.1 - 2026-12-23 [security]
+
+### Security
+
+- **Security fixes** for deployments with more than one user, and for the check
+  that looks for instructions aimed at the AI in incoming mail. The second
+  applies to every deployment. Update as soon as you can.
+- If you chose your own model for the injection check, it must now give a clear
+  answer. A message counts as suspicious when it doesn't. Models that think
+  before they answer get more room for it, and Settings → System status shows
+  when the check gets no clear answer.
+
 ### Fixed
 
 - **A message can no longer grow without end in the reader.** A message
@@ -38,6 +281,41 @@ a change to what a licence covers.
   newsletters and mail whose pictures load one by one keep their full
   height as before. A frame is also never taller than 20,000px; a longer
   message scrolls for the rest.
+- **Images in a held message show on the Approvals page.** When an agent's
+  message draws an image it attached (a `cid:` image), the approval page now
+  shows that image instead of a broken one. Images from other sites stay
+  blocked. Pictures in the message no longer appear in the list of attached
+  files.
+- Approvals keep attachment names visible after a decision and when an inline
+  image is unavailable. Inline images also resolve when the message uses
+  unquoted image sources or spaces around `src` values, including when the
+  approval was read from the list across mailboxes.
+- **Pictures inside a message show in the reader.** A logo or screenshot that
+  the sender placed in the message itself (a `cid:` image) was a broken
+  picture. The reader draws messages in a sealed frame that carries no
+  sign-in, so the image request was refused. Each such image now has its own
+  signed address, which serves that one image, expires within two days, and is
+  only given out with the message. Nothing to set up, also behind Cloudflare
+  Access.
+- **A stalled injection check no longer costs a message its labels.** Before AI
+  reads a new message, it is checked for instructions aimed at the AI. Now
+  and then Workers AI never answered that check, and after 15 seconds the
+  message was filed as suspicious: no labels, no second look, and an
+  automatic draft with fewer tools. When a check has not answered after 6
+  seconds, a second one now starts beside it and the first answer counts. If
+  both fail, labelling tries the message again.
+- "Label recent mail" stops after three failures in a row instead of spending
+  the day's AI limit on them, and one message that always fails no longer
+  holds up the rest.
+
+### Added
+
+- The API returns each held attachment's `disposition` and `content_id`, and
+  `GET /api/v1/mailboxes/:mailbox/approvals/:id/messages/:m/attachments/:a`
+  downloads one while the approval is pending or failed.
+  The CLI command is `cloudmail approval attachment`. The TypeScript and
+  Python SDK source trees also include `approvals.attachment()`; SDK packages
+  are published separately from the app.
 
 ## 1.31.2 - 2026-12-21 [security]
 

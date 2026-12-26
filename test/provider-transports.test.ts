@@ -393,7 +393,7 @@ describe("Resend classification, retry and idempotency", () => {
 		expect(await resendIdempotencyKey("row-1", "a")).not.toBe(await resendIdempotencyKey("row-1", "b"));
 	});
 
-	it("retries 429 rate limit, 409 concurrent, 5xx and network errors at most twice, then is unconfirmed", async () => {
+	it("retries 429 rate limit, 409 concurrent, 5xx and network errors at most twice, then is unconfirmed unless it was only told to slow down", async () => {
 		for (const a of [
 			{ status: 429, body: { name: "rate_limit_exceeded" }, headers: { "retry-after": "1" } },
 			{ status: 409, body: { name: "concurrent_idempotent_requests" } },
@@ -405,9 +405,60 @@ describe("Resend classification, retry and idempotency", () => {
 			resendTransportDeps.fetchImpl = f.impl;
 			const err = await r().send(msg).catch((e) => e);
 			expect(f.calls).toHaveLength(3);
-			expect(err.code).toBe("E_RESEND_UNCONFIRMED");
-			expect(classifySendFailure(err)).toBe("unconfirmed");
+			const slowed = !(a instanceof Error) && a.status === 429;
+			expect(err.code).toBe(slowed ? "E_RESEND_RATE_LIMITED" : "E_RESEND_UNCONFIRMED");
+			expect(classifySendFailure(err)).toBe(slowed ? "rejected" : "unconfirmed");
 			if (!(a instanceof Error) && a.headers?.["retry-after"]) expect(sleeps).toEqual([1000, 1000]);
+		}
+	});
+
+	it("ends in time for its outcome to be written down, however slow Resend is", async () => {
+		// Cloudflare stops work after the answer to the browser at 30 seconds.
+		const real = { now: providerSendDeps.now, sleep: providerSendDeps.sleep };
+		let clock = 0;
+		providerSendDeps.now = () => clock;
+		providerSendDeps.sleep = async (ms) => void (clock += ms);
+		const waits: number[] = [];
+		const timeout = vi.spyOn(globalThis, "setTimeout");
+		let calls = 0;
+		resendTransportDeps.fetchImpl = (async () => {
+			calls++;
+			const allowed = Number(timeout.mock.calls.at(-1)?.[1]);
+			waits.push(allowed);
+			clock += allowed;
+			throw new DOMException("aborted", "AbortError");
+		}) as never;
+		const err = await r().send(msg).catch((e) => e);
+		timeout.mockRestore();
+		Object.assign(providerSendDeps, real);
+		expect(err.code).toBe("E_RESEND_UNCONFIRMED");
+		expect(calls).toBe(2);
+		expect(waits[0]).toBe(15_000);
+		expect(clock).toBeLessThanOrEqual(24_500);
+	});
+
+	it("an answer that starts and doesn't end is no answer", async () => {
+		providerSendDeps.timeoutMs = 20;
+		const total = providerSendDeps.totalMs;
+		providerSendDeps.totalMs = 1020;
+		resendTransportDeps.fetchImpl = (async () => new Response(new ReadableStream({ start() {} }), { status: 200 })) as never;
+		const err = await r().send(msg).catch((e) => e);
+		providerSendDeps.totalMs = total;
+		expect(err.code).toBe("E_RESEND_UNCONFIRMED");
+	});
+
+	it("a refusal after a try that got no answer is unconfirmed: the first one may have been taken", async () => {
+		const refused: Answer = { status: 401, body: { name: "validation_error" } };
+		for (const [first, code] of [
+			[new TypeError("fetch failed"), "E_RESEND_UNCONFIRMED"],
+			[{ status: 503, body: {} }, "E_RESEND_UNCONFIRMED"],
+			[{ status: 429, body: { name: "rate_limit_exceeded" } }, "E_RESEND_INVALID_KEY"],
+		] as [Answer, string][]) {
+			const f = fake([first, refused]);
+			resendTransportDeps.fetchImpl = f.impl;
+			const err = await r().send(msg).catch((e) => e);
+			expect(f.calls).toHaveLength(2);
+			expect(err.code).toBe(code);
 		}
 	});
 
@@ -422,6 +473,8 @@ describe("Resend classification, retry and idempotency", () => {
 		expect(classifyResendResponse(401, "validation_error", "", null)).toMatchObject({ kind: "rejected", code: "E_RESEND_INVALID_KEY" });
 		expect(classifyResendResponse(403, "validation_error", "domain not verified", null)).toMatchObject({ kind: "rejected", code: "E_RESEND_FORBIDDEN" });
 		expect(classifyResendResponse(422, "invalid_attachment", "", null)).toMatchObject({ kind: "rejected", code: "E_RESEND_INVALID_ATTACHMENT" });
+		// It gave up waiting for the request: tried again, and not known if that goes on.
+		expect(classifyResendResponse(408, "", "", null)).toMatchObject({ kind: "retry" });
 		expect(classifyResendResponse(422, "missing_required_field", "", null)).toMatchObject({ kind: "rejected", code: "E_RESEND_REJECTED" });
 		expect(classifySendFailure(new ProviderSendError("E_RESEND_REJECTED", "x", "resend", "t"))).toBe("rejected");
 	});

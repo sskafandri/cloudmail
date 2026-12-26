@@ -8,9 +8,10 @@ copy, read [upgrade.md](upgrade.md) instead.
 A release is a tag `vX.Y.Z` on `main`. `release.yml` makes that tag, and the
 GitHub Release, on the first push to `main` that changes the `version` in
 `package.json` (with its `## X.Y.Z - YYYY-MM-DD` entry in CHANGELOG.md).
-Every deployment's **cloudmail update** workflow runs daily at 06:41 UTC. It
-takes the newest tag that matches `vX.Y.Z` exactly, and copies that opted
-into automatic merging deploy it the same morning.
+Every deployment's **cloudmail update** workflow is set for 06:41 UTC daily,
+though GitHub often starts it hours later. It takes the newest tag that
+matches `vX.Y.Z` exactly, and copies that opted into automatic merging deploy
+it the same day.
 
 So merging a version bump to `main` is the same as shipping to every customer
 within a day. That is why `main` only takes a version bump from a release
@@ -32,6 +33,13 @@ a release branch (`release/X.Y.Z`) or a Dependabot branch. The test cannot see
 the base branch, so it can't catch a version bump hidden below `Unreleased`.
 Don't do that.
 
+**After merging or rebasing onto a release**, check that your lines are still
+under `## Unreleased`. The release renamed that heading, and git moves your
+lines into the released entry without a conflict. The same test catches it: the
+released entries must match the fingerprint in `scripts/released-changelog.json`,
+which only a release pull request updates (or one that corrects an old entry on
+purpose, with `node scripts/release-check.mjs --seal`).
+
 ## Cutting a release
 
 1. **Choose the version.** Patch: fixes only. Minor: new features, nothing a
@@ -45,6 +53,8 @@ Don't do that.
      `package-lock.json` to `X.Y.Z`;
    - in CHANGELOG.md, rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD`
      (plus any flags), and put a new, empty `## Unreleased` above it;
+   - run `node scripts/release-check.mjs --seal`, which records the released
+     entries in `scripts/released-changelog.json`;
    - change nothing else.
 
    Run `node scripts/release-check.mjs` on the branch. It checks the version
@@ -101,11 +111,18 @@ Don't do that.
    GitHub refuses the merge if the head moved, so a change that mailer has
    not run can't slip in. `release.yml` then tags `vX.Y.Z`, publishes the
    GitHub Release and builds the CLI, and customers take it at the next
-   06:41 UTC run.
+   daily run.
 
-   **Timing:** promote before 03:00 UTC, so the tag and the GitHub Release
-   are in place well before the customer run. Between 03:00 and 06:41 UTC,
-   hold the release until that day's run has finished, then promote.
+   **Timing:** the customer run is set for 06:41 UTC, but GitHub starts
+   scheduled workflows late, by hours: from 17 to 22 December 2026 mailer's
+   run started between 12:44 and 16:09 UTC. Each deployment has a run of its
+   own, and any of them can start at any time from 06:41 UTC on, so no lead
+   time is guaranteed. Promote as early in the day as you can, ideally before
+   06:41 UTC and not after about 08:30 UTC. Otherwise wait until mailer's own
+   run of that day has finished, the best sign we have that most others have
+   too. A customer's run can still start after that and take the new tag. If a
+   serious problem shows up before the runs start, tag a fixed
+   version first.
 
 6. **Confirm.** The published tag's tree matches what mailer runs. In a
    fresh clone (the candidate clone has a local tag of the same name):
@@ -117,6 +134,12 @@ Don't do that.
 
    Also check that the GitHub Release has its CLI archives, and that mailer's
    next scheduled update finds nothing new.
+
+7. **Refresh the website.** trycloudmail.com states the latest release and
+   counts the API, the CLI and the MCP tools from it. Its daily `Refresh app
+   data` workflow pushes the new numbers to the branch `appdata-refresh`, but
+   nothing goes live until that branch is merged, so merge it (or run the
+   workflow by hand first) as part of the release.
 
 If the live check fails, fix forward on `main` with a feature pull request
 and cut the release again; the version was never published. A release whose

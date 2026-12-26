@@ -56,6 +56,7 @@ import {
 	unlistedModel,
 	unlistedWarning,
 	withTested,
+	workersAiPick,
 } from "../../shared/workers-ai";
 import { monthWindow } from "../../shared/usage";
 import {
@@ -65,9 +66,11 @@ import {
 	apiBaseFor,
 	canonicalBaseUrl,
 	checkRoleModel,
+	effectiveModelId,
 	headerNameProblem,
 	headerValueProblem,
 	needsCustomIds,
+	scansOnWorkersAi,
 	tokenHint,
 	type RoleProblem,
 } from "../../shared/ai-gateway";
@@ -80,7 +83,7 @@ import { hasAuthSecret, providerKeyMaterial, sealProviderHeader, sealProviderTok
 import { factoryFromClient, loadGatewayClient, ownHosts } from "../lib/ai-gateway-factory";
 import { discoverModels } from "../lib/ai-discovery";
 import { applyProbeResults, defaultChecks, PROBE_CHECKS, runProbes, runWorkersAiProbes } from "../lib/ai-probes";
-import { aiBreaker } from "../lib/ai-breaker";
+import { gatewayHealth } from "../lib/ai-gateway-health";
 import { aiAvailable, workersAiModelFor } from "../lib/ai-router";
 import { usageStore } from "../lib/usage";
 import { workersAiCatalogue } from "../lib/workers-ai-catalogue";
@@ -137,9 +140,8 @@ aiProviderRoutes.use("/api/v1/ai/routing", requireAiAdmin, requireAiPerson);
 
 // ── Views ──────────────────────────────────────────────────────────
 
-export function providerView(p: AiProvider) {
+async function providerView(env: { BUCKET?: unknown }, p: AiProvider, routing?: AiProvidersFile["routing"]) {
 	const models = providerModels(p);
-	const breakerState = aiBreaker.state(p.id);
 	return {
 		id: p.id,
 		label: p.label,
@@ -166,7 +168,7 @@ export function providerView(p: AiProvider) {
 		},
 		models,
 		needsCustomIds: needsCustomIds(p.baseUrl),
-		breaker: { state: breakerState, openUntil: null as number | null },
+		breaker: await gatewayHealth(env, p, routing),
 		createdAt: p.createdAt,
 		updatedAt: p.updatedAt,
 	};
@@ -186,8 +188,16 @@ function embeddingsMode(file: AiProvidersFile): "gateway" | "workers-ai" | "off"
 	return "gateway";
 }
 
+/** Where the prompt-injection check runs, or would run, while a gateway is active. */
+function injectionScannerMode(file: AiProvidersFile): "gateway" | "workers-ai" {
+	const { routing } = file;
+	// Before activation a missing model is only a gap, not a choice.
+	const onWorkersAi = routing.gatewayProviderId ? scansOnWorkersAi(routing) : routing.workersAiExceptions.includes("injection_scanner");
+	return onWorkersAi ? "workers-ai" : "gateway";
+}
+
 function routingView(file: AiProvidersFile) {
-	return { ...file.routing, embeddingsMode: embeddingsMode(file) };
+	return { ...file.routing, embeddingsMode: embeddingsMode(file), injectionScanner: injectionScannerMode(file) };
 }
 
 /** Problems stopping the active (or a candidate) provider from serving every role. */
@@ -195,7 +205,9 @@ function problemsFor(file: AiProvidersFile, providerId: string | null): RoleProb
 	if (!providerId) return [];
 	const p = file.providers.find((x) => x.id === providerId);
 	if (!p) return [{ role: "agent_chat", reason: "That provider no longer exists." }];
-	return activationProblems(p, file.routing, providerModels(p));
+	const problems = activationProblems(p, file.routing, providerModels(p));
+	// Already active without a model for the check: it runs on Workers AI, which the view says.
+	return scansOnWorkersAi(file.routing) ? problems.filter((x) => x.role !== "injection_scanner") : problems;
 }
 
 const ROLES = AI_ROLES.map((role) => ({
@@ -351,7 +363,7 @@ async function body(c: AppContext): Promise<unknown> {
 aiProviderRoutes.get("/api/v1/ai/providers", async (c) => {
 	const file = (await getAiProvidersFile(c.env.BUCKET, { fresh: true })) ?? emptyAiProvidersFile();
 	return c.json({
-		providers: file.providers.map(providerView),
+		providers: await Promise.all(file.providers.map((p) => providerView(c.env, p, file.routing))),
 		routing: routingView(file),
 		problems: problemsFor(file, file.routing.gatewayProviderId),
 		roles: ROLES,
@@ -376,7 +388,7 @@ export function workersAiView(env: { SUMMARY_MODEL?: string }, file: AiProviders
 		builtIn: true as const,
 		roles: AI_ROLES.map((role) => {
 			const locked = WORKERS_AI_PINNED_ROLES.includes(role);
-			const picked = locked ? null : (picks[role] ?? null);
+			const picked = locked ? null : workersAiPick(role, picks);
 			return {
 				role,
 				modelId: workersAiModelFor(env, role, null, picks),
@@ -401,6 +413,7 @@ export function aiStatus(file: AiProvidersFile) {
 	if (gateway) {
 		if (r.disabledRoles.includes("embeddings")) exceptions.push({ role: "embeddings", text: "Semantic search is off." });
 		else if (r.workersAiExceptions.includes("embeddings")) exceptions.push({ role: "embeddings", text: "Embeddings run on Workers AI." });
+		if (scansOnWorkersAi(r)) exceptions.push({ role: "injection_scanner", text: "The prompt-injection check runs on Workers AI." });
 		if (r.fallbackToWorkersAi) exceptions.push({ role: null, text: "Failed text calls retry on Workers AI; embeddings stay on their configured model." });
 	}
 	return {
@@ -528,7 +541,8 @@ aiProviderRoutes.patch(`/api/v1/ai/providers/${WORKERS_AI_PROVIDER_ID}/routing`,
 					continue;
 				}
 				if (role === "embeddings" && next !== current && workersAiServesEmbeddings) reindex = true;
-				if (modelId === null) delete picks[role];
+				// The scanner's default can't chat, which an earlier version would ask a stored pick to do.
+				if (modelId === null || (role === "injection_scanner" && modelId === WORKERS_AI_DEFAULTS[role])) delete picks[role];
 				else picks[role] = modelId;
 			}
 			if (problems.length) {
@@ -663,7 +677,7 @@ aiProviderRoutes.post("/api/v1/ai/providers", async (c) => {
 				headers: provider.headers.map((h) => h.name).join(",") || null,
 			},
 		});
-		return c.json({ provider: providerView(provider) }, 201);
+		return c.json({ provider: await providerView(c.env, provider) }, 201);
 	} catch (e) {
 		return fail(c, e);
 	}
@@ -732,7 +746,7 @@ aiProviderRoutes.patch("/api/v1/ai/providers/:id", async (c) => {
 			target: provider.id,
 			detail: { provider: provider.id, host: hostOf(provider.baseUrl), changed: changed.join(",") || null },
 		});
-		return c.json({ provider: providerView(provider) });
+		return c.json({ provider: await providerView(c.env, provider) });
 	} catch (e) {
 		return fail(c, e);
 	}
@@ -805,7 +819,7 @@ aiProviderRoutes.post("/api/v1/ai/providers/:id/discover", async (c) => {
 			cur.updatedAt = new Date().toISOString();
 			return { file, result: cur };
 		});
-		return c.json({ provider: providerView(provider) });
+		return c.json({ provider: await providerView(c.env, provider) });
 	} catch (e) {
 		return fail(c, e);
 	}
@@ -924,7 +938,7 @@ aiProviderRoutes.patch("/api/v1/ai/providers/:id/models", async (c) => {
 				overrides: (input.caps ?? []).map((o) => o.id).join(",") || null,
 			},
 		});
-		return c.json({ provider: providerView(provider) });
+		return c.json({ provider: await providerView(c.env, provider) });
 	} catch (e) {
 		return fail(c, e);
 	}
@@ -962,7 +976,7 @@ aiProviderRoutes.post("/api/v1/ai/providers/:id/test", async (c) => {
 			}
 			return { file, result: cur };
 		});
-		return c.json({ results, provider: providerView(provider) });
+		return c.json({ results, provider: await providerView(c.env, provider) });
 	} catch (e) {
 		return fail(c, e);
 	}
@@ -974,7 +988,7 @@ aiProviderRoutes.get("/api/v1/ai/routing", async (c) => {
 	const file = await getAiProvidersFile(c.env.BUCKET, { fresh: true });
 	if (!file) {
 		return c.json({
-			routing: { gatewayProviderId: null, models: {}, fallbackToWorkersAi: false, workersAiExceptions: [], disabledRoles: [], embeddingsMode: "gateway" },
+			routing: { gatewayProviderId: null, models: {}, fallbackToWorkersAi: false, workersAiExceptions: [], disabledRoles: [], embeddingsMode: "gateway", injectionScanner: "gateway" },
 			problems: [],
 		});
 	}
@@ -988,6 +1002,7 @@ const RoutingPatch = z
 		default: z.string().regex(MODEL_ID).nullable().optional(),
 		fallbackToWorkersAi: z.boolean().optional(),
 		embeddings: z.enum(["gateway", "workers-ai", "off"]).optional(),
+		injectionScanner: z.enum(["gateway", "workers-ai"]).optional(),
 	})
 	.strict();
 
@@ -999,6 +1014,7 @@ aiProviderRoutes.patch("/api/v1/ai/routing", async (c) => {
 		}
 		const result = await updateAiProvidersFile(c.env.BUCKET, (file) => {
 			const r = file.routing;
+			const scannedOnGateway = !!r.gatewayProviderId && !scansOnWorkersAi(r);
 			if (input.gatewayProviderId !== undefined) r.gatewayProviderId = input.gatewayProviderId;
 			if (input.fallbackToWorkersAi !== undefined) r.fallbackToWorkersAi = input.fallbackToWorkersAi;
 			if (input.embeddings !== undefined) {
@@ -1007,6 +1023,10 @@ aiProviderRoutes.patch("/api/v1/ai/routing", async (c) => {
 				if (input.embeddings === "workers-ai") r.workersAiExceptions.push("embeddings");
 				if (input.embeddings === "off") r.disabledRoles.push("embeddings");
 				if (input.embeddings !== "gateway") delete r.models.embeddings;
+			}
+			if (input.injectionScanner !== undefined) {
+				r.workersAiExceptions = r.workersAiExceptions.filter((x) => x !== "injection_scanner");
+				if (input.injectionScanner === "workers-ai") r.workersAiExceptions.push("injection_scanner");
 			}
 			// The provider the picks are checked against: the active one, or the one being activated.
 			const targetId = r.gatewayProviderId ?? null;
@@ -1038,6 +1058,13 @@ aiProviderRoutes.patch("/api/v1/ai/routing", async (c) => {
 					else r.default = { modelId: input.default };
 				}
 			}
+			// Without a model there the router keeps the check on Workers AI, which
+			// takes the admin's choice, not a cleared model.
+			if (target && (input.injectionScanner === "gateway" || (scannedOnGateway && scansOnWorkersAi(r) && input.injectionScanner !== "workers-ai"))) {
+				const id = effectiveModelId(r, "injection_scanner");
+				const verdict = checkRoleModel("injection_scanner", providerModels(target).find((m) => m.id === id), target.wire);
+				if (!verdict.ok) pickProblems.push({ role: "injection_scanner", reason: id ? verdict.reason : "The prompt-injection check needs a model on this gateway, or its switch turned on." });
+			}
 			if (pickProblems.length) {
 				throw new InputError("Some choices don't meet their role's needs.", "models", 422, "capability_check_failed", { problems: pickProblems });
 			}
@@ -1059,6 +1086,7 @@ aiProviderRoutes.patch("/api/v1/ai/routing", async (c) => {
 				active: result.routing.gatewayProviderId,
 				fallback: result.routing.fallbackToWorkersAi,
 				embeddings: embeddingsMode(result),
+				injectionScanner: injectionScannerMode(result),
 				roles: Object.entries(result.routing.models)
 					.map(([role, ref]) => `${role}=${ref.modelId}`)
 					.join(",") || null,

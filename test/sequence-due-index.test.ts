@@ -86,7 +86,7 @@ type Bucket = ReturnType<typeof r2>;
 function harness() {
 	const bucket = r2();
 	const sent: any[] = [];
-	const stub = { createEmail: async () => {} };
+	const stub = { isSequenceStopped: async () => false, createEmail: async () => {} };
 	const env = {
 		BUCKET: bucket,
 		MAILBOX: { idFromName: (n: string) => n, get: () => stub },
@@ -380,7 +380,7 @@ describe("stale markers", () => {
 
 		const result = await dispatchDueSequenceEmails(h.env);
 
-		expect(result).toEqual({ sent: 0, skipped: 0, suppressed: 0, failed: 0 });
+		expect(result).toEqual({ sent: 0, unclear: 0, skipped: 0, suppressed: 0, failed: 0 });
 		expect(h.sent).toHaveLength(0);
 		expect(keys(h.bucket, "sequence-due/")).toEqual([]);
 		expect(keys(h.bucket, "sequence-pending/")).toEqual([]);

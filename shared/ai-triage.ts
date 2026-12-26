@@ -15,6 +15,7 @@
  *      injection scanner and a per-mailbox daily cap.
  */
 
+import { cutText } from "./cut-text";
 import { Folders } from "./folders";
 
 // ── Presets ────────────────────────────────────────────────────────
@@ -436,6 +437,8 @@ export function buildClassifyRequest(input: {
 }): {
 	system: string;
 	user: string;
+	/** The sender's part of `user`, without the fence: what the injection check reads. */
+	untrusted: string;
 	schema: Record<string, unknown>;
 	keys: Map<string, string>;
 } {
@@ -474,15 +477,12 @@ export function buildClassifyRequest(input: {
 		.filter(Boolean)
 		.join("\n\n");
 
-	const body = input.message.text.slice(0, CLASSIFY_MAX_CHARS);
+	const body = cutText(input.message.text, CLASSIFY_MAX_CHARS);
 	const fromLine = input.message.fromName
 		? `${input.message.fromName} <${input.message.from}>`
 		: input.message.from;
-	const user = fenceUntrusted(
-		"EMAIL",
-		`From: ${fromLine}\nSubject: ${input.message.subject}\n\n${body}`,
-		input.nonce,
-	);
+	const untrusted = `From: ${fromLine}\nSubject: ${input.message.subject}\n\n${body}`;
+	const user = fenceUntrusted("EMAIL", untrusted, input.nonce);
 
 	const properties: Record<string, unknown> = {
 		labels: {
@@ -501,7 +501,7 @@ export function buildClassifyRequest(input: {
 		properties.confidence = { type: "string", enum: [...VERDICT_CONFIDENCES] };
 		required.push("sender_kind", "confidence");
 	}
-	return { system, user, schema: { type: "object", properties, required }, keys };
+	return { system, user, untrusted, schema: { type: "object", properties, required }, keys };
 }
 
 export interface ClassifyResult {

@@ -21,7 +21,7 @@ Only a signed-in person can change the mode, in the app under Mailbox settings, 
 Two more rules apply in every mode except `draft_only`:
 
 - A mailbox has a **skip-approval list** of addresses and domains. A send where every recipient is on the list goes straight out, even in `approve` mode.
-- A send that follows a read the injection detector flagged is always held, whatever the mode. Its `reason` is `injection_suspected`.
+- When an agent opens an email or a conversation, cloudmail checks it for text that tries to steer AI. A send that follows a read that was flagged, or could not be fully checked, is held for approval, in `auto` mode too. Its `reason` is `injection_suspected`. No check catches everything, so keep approval on.
 
 ## Check what will happen
 
@@ -121,7 +121,7 @@ curl "{{BASE_URL}}/api/v1/mailboxes/support@example.com/approvals/apr_0123456789
 | `sent` | Approved and accepted by the mail provider. `sent_messages` lists the Sent copy and the provider's id. |
 | `rejected` | A person rejected it. `note` may say why. Nothing was sent. |
 | `failed` | The provider refused it before accepting. It was not sent and can be retried. |
-| `sent_unconfirmed` | A timeout or an ambiguous error. It may have been delivered, so it is final and is never sent again. |
+| `sent_unconfirmed` | A timeout or an ambiguous error. It may have been delivered, so it is final and is never sent again by itself. A single message also waits in its mailbox for a person to decide; bulk and calendar mail does not. |
 
 Other read calls, all with the `mail:read` scope:
 
@@ -183,6 +183,6 @@ The response is `{"approval": {...}, "result": {...}}`. If the send was revised 
 | --- | --- |
 | `409` | Already decided, or revised since the revision you named. |
 | `410` | The hold expired. |
-| `502` | Approved, but the provider refused the message. The approval is now `failed`. |
+| `502` | Approved, but the provider refused the message. The approval is now `failed`. With `code: send_unconfirmed`, the provider gave no clear answer: the approval is `sent_unconfirmed`, the message may have been sent, so don't send it again. |
 
 Every hold, send, refusal, approval and rejection is written to the mailbox's access log, with the user and the token that acted.

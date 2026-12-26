@@ -409,15 +409,28 @@ export class BodyTooLargeError extends Error {
 
 /**
  * Read a request body with a hard cap, undoing gzip when the client used it.
- * The cap applies to the decoded size, so a small compressed body cannot
- * expand past it.
+ * The cap applies to the decoded size, but the runtime may hold more than that
+ * while it unpacks: only for callers whose password has been checked.
  */
 export async function readBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+	const gzip = (request.headers.get("content-encoding") ?? "").toLowerCase().includes("gzip");
+	return readCapped(request, maxBytes, gzip ? new DecompressionStream("gzip") : null);
+}
+
+/**
+ * The same without undoing gzip, for routes anyone can call. Workers unpacks a
+ * chunk completely before the reader sees any of it, so a small compressed body
+ * would fill the memory whatever the cap says.
+ */
+export function readRawBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+	return readCapped(request, maxBytes, null);
+}
+
+async function readCapped(request: Request, maxBytes: number, unpack: DecompressionStream | null): Promise<Uint8Array> {
 	const declared = Number(request.headers.get("content-length") ?? "");
 	if (Number.isFinite(declared) && declared > maxBytes) throw new BodyTooLargeError(maxBytes);
 	if (!request.body) return new Uint8Array(0);
-	const gzip = (request.headers.get("content-encoding") ?? "").toLowerCase().includes("gzip");
-	const stream = gzip ? request.body.pipeThrough(new DecompressionStream("gzip")) : request.body;
+	const stream = unpack ? request.body.pipeThrough(unpack) : request.body;
 	const reader = stream.getReader();
 	const chunks: Uint8Array[] = [];
 	let size = 0;

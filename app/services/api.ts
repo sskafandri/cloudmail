@@ -144,6 +144,8 @@ function handleUnauthenticated(url: string, status: number, body: Record<string,
 export async function request<T>(
 	url: string,
 	options: RequestInit = {},
+	/** Sees the headers of an answer that is not an error. */
+	onHeaders?: (headers: Headers) => void,
 ): Promise<T> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -170,13 +172,15 @@ export async function request<T>(
 			throw new ApiError(res.status, body);
 		}
 
+		onHeaders?.(res.headers);
 		if (res.status === 204) return undefined as T;
 
 		const contentType = res.headers.get("content-type") ?? "";
 		if (contentType.includes("application/json")) {
-			return res.json() as Promise<T>;
+			// Awaited here, so the time limit covers the body too.
+			return (await res.json()) as T;
 		}
-		return res.blob() as unknown as T;
+		return (await res.blob()) as unknown as T;
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -191,12 +195,13 @@ function get<T>(url: string, opts?: { params?: Record<string, string>; responseT
 	});
 }
 
-function post<T>(url: string, body?: unknown, opts?: { signal?: AbortSignal }) {
+function post<T>(url: string, body?: unknown, opts?: { signal?: AbortSignal; idempotencyKey?: string; onHeaders?: (headers: Headers) => void }) {
 	return request<T>(url, {
 		method: "POST",
 		signal: opts?.signal,
+		...(opts?.idempotencyKey ? { headers: { "Idempotency-Key": opts.idempotencyKey } } : {}),
 		body: body != null ? JSON.stringify(body) : undefined,
-	});
+	}, opts?.onHeaders);
 }
 
 function put<T>(url: string, body?: unknown) {
@@ -1124,19 +1129,6 @@ const api = {
 	// Emails
 	listEmails: (mailboxId: string, params: Record<string, string>, opts?: { signal?: AbortSignal }) =>
 		get<EmailListResponse | Email[]>(`/api/v1/mailboxes/${mailboxId}/emails`, { params, signal: opts?.signal }),
-	/**
-	 * Deliver a message immediately.
-	 *
-	 * Returns the stored row's id — the route answers `202 {id, status}`. It was
-	 * typed `void`, which was simply wrong about the response and meant a caller
-	 * that needs the id (the no-delay send path in `useSendWithUndo`) could not see
-	 * it without a cast.
-	 */
-	sendEmail: (mailboxId: string, email: unknown) =>
-		post<{ id: string; status: string }>(
-			`/api/v1/mailboxes/${mailboxId}/emails`,
-			email,
-		),
 	getEmail: (mailboxId: string, id: string, opts?: { signal?: AbortSignal }) =>
 		// Encoded: `id` may be an RFC Message-ID (a draft's `in_reply_to`).
 		get<Email>(`/api/v1/mailboxes/${mailboxId}/emails/${encodeURIComponent(id)}`, { signal: opts?.signal }),
@@ -1484,14 +1476,17 @@ const api = {
 			signal: opts?.signal,
 		}),
 	/**
-	 * Queue a message for later delivery. Same body as sendEmail plus either
+	 * Queue a message for later delivery. Same body as `POST …/emails` plus either
 	 * `send_at` (ISO) or `delay_seconds` — a short delay is how Undo Send works.
 	 */
-	scheduleEmail: (
+	scheduleEmail: async (
 		mailboxId: string,
 		email: Record<string, unknown> & ({ send_at: string } | { delay_seconds: number }),
-	) =>
-		post<{
+		/** Repeats of one send carry the same key, so it is queued once. See ~/lib/send-attempt. */
+		idempotencyKey?: string,
+	) => {
+		let headers = new Headers();
+		const answer = await post<{
 			id: string;
 			status: string;
 			send_at: string;
@@ -1500,7 +1495,17 @@ const api = {
 		}>(
 			`/api/v1/mailboxes/${mailboxId}/scheduled-sends`,
 			email,
-		),
+			{ idempotencyKey, onHeaders: (h) => (headers = h) },
+		);
+		const now = Date.parse(headers.get("Date") ?? "");
+		return {
+			...answer,
+			/** The answer to an earlier request with this key: what became of the message since is not in it. */
+			replayed: headers.get("Idempotent-Replayed") === "true",
+			/** Until it goes out, by the server's clock. */
+			remainingMs: Date.parse(answer.send_at) - (Number.isNaN(now) ? Date.now() : now),
+		};
+	},
 	cancelScheduledSend: (mailboxId: string, emailId: string) =>
 		del<{ status: string }>(`/api/v1/mailboxes/${mailboxId}/scheduled-sends/${emailId}`),
 	/**
@@ -1512,6 +1517,30 @@ const api = {
 			`/api/v1/mailboxes/${mailboxId}/scheduled-sends/${emailId}/send-now`,
 			{},
 		),
+	/**
+	 * The two answers to "we don't know if this message was sent". Both end
+	 * the notice; 409 means someone else (another device, a second click) got
+	 * there first.
+	 */
+	/** `attempts`: the count the notice showed, so a second request from the same view loses. */
+	sendUnconfirmedAgain: (mailboxId: string, emailId: string, attempts: number) =>
+		post<{ status: string }>(
+			`/api/v1/mailboxes/${mailboxId}/scheduled-sends/${emailId}/send-again`,
+			{ attempts },
+		),
+	markUnconfirmedSent: (mailboxId: string, emailId: string, attempts: number) =>
+		post<{ status: string }>(
+			`/api/v1/mailboxes/${mailboxId}/scheduled-sends/${emailId}/mark-sent`,
+			{ attempts },
+		),
+	/** Only the sends given up on lately and not dealt with. */
+	listFailedSends: (mailboxId: string, opts?: { signal?: AbortSignal }) =>
+		get<ScheduledSend[]>(`/api/v1/mailboxes/${mailboxId}/scheduled-sends?status=failed`, { signal: opts?.signal }),
+	/** Only the sends still waiting for a person; a short list, unlike the full schedule history. */
+	listUnconfirmedSends: (mailboxId: string, opts?: { signal?: AbortSignal }) =>
+		get<ScheduledSend[]>(`/api/v1/mailboxes/${mailboxId}/scheduled-sends?status=unconfirmed`, {
+			signal: opts?.signal,
+		}),
 
 	// Bulk actions
 	/**
@@ -1578,6 +1607,10 @@ const api = {
 			version: number;
 			inboxUnread: number;
 			inboxUnreadHighPriority: number;
+			/** Sends with no clear answer that nobody has dealt with yet. Absent from an older server. */
+			sendsUnconfirmed?: number;
+			/** Sends given up on lately that nobody has dealt with. Absent from an older server. */
+			sendsFailed?: number;
 		}>(`/api/v1/mailboxes/${mailboxId}/state`),
 
 	// Filter rules. Applied as mail arrives, so ordering is meaningful and the

@@ -16,7 +16,7 @@ import type { MailboxCapability } from "./capabilities";
 import { requiredTokenScope } from "./token-scope-guard";
 import { TOKEN_SCOPES, type TokenScope } from "../../shared/token-scopes";
 import { RULE_ACTION_TYPES, RULE_FIELDS, RULE_OPERATORS, RULE_TRIGGERS } from "../../shared/rules";
-import { ADAPTER_TYPES } from "../../shared/adapters";
+import { STABLE_ADAPTER_TYPES } from "../../shared/adapters";
 import { WEBHOOK_EVENT_TYPES } from "../../shared/webhooks";
 import { SENDER_KINDS, TRIAGE_PRESET_KEYS } from "../../shared/ai-triage";
 import { AGENT_SEND_MODES } from "../../shared/agent-inboxes";
@@ -218,13 +218,23 @@ const RuleCondition = obj(
 	["field", "operator"],
 );
 
+/**
+ * An adapter type. A plain string, not a list: a deployment may turn on
+ * adapters that are not offered to everyone yet (preview ones), and the
+ * document must not name those.
+ */
+const ADAPTER_TYPE = str({
+	maxLength: 40,
+	description: `The adapter, from GET /api/v1/adapters: ${STABLE_ADAPTER_TYPES.map((t) => `\`${t}\``).join(", ")}, or another this deployment offers.`,
+});
+
 const RuleAction = obj(
 	{
 		type: strEnum([...RULE_ACTION_TYPES]),
 		value: str({
 			maxLength: 254,
 			description:
-				"Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read.",
+				"Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. `notify` and `create_ticket` take a connection id (`con_…`) that covers this mailbox: a chat connection for `notify`, a ticket connection (GitHub Issues) for `create_ticket`. `create_ticket` opens one ticket per conversation and adds replies as comments; it is for `received` and `reply_received` rules only, and it never acts on automated mail, list mail or mail from ticket systems (github.com, linear.app, atlassian.net, zendesk.com), whatever the rule's `unless` conditions say.",
 		}),
 	},
 	["type"],
@@ -795,6 +805,7 @@ const schemas: Record<string, SchemaObject> = {
 			content_id: str(),
 			disposition: str(),
 			blocked: { type: ["boolean", "integer"], description: "Refused at delivery; no blob stored." },
+			url: str({ description: "Only for an image the body shows with `cid:`: a signed path that serves it without a session, for the web app's sandboxed message frame. Expires within two days." }),
 		},
 		["id", "filename", "mimetype", "size"],
 	),
@@ -1414,7 +1425,10 @@ const schemas: Record<string, SchemaObject> = {
 		{
 			email_id: str(),
 			send_at: str(),
-			status: strEnum(["pending", "sent", "failed"]),
+			status: strEnum(["pending", "sending", "sent", "failed", "unconfirmed"], {
+				description:
+					"`unconfirmed`: the mail provider gave no clear answer, so it is not known whether the message was sent. It is not sent again automatically; a person decides in the app.",
+			}),
 			attempts: int(),
 			last_error: nullable(str()),
 			subject: nullable(str()),
@@ -1498,20 +1512,35 @@ const schemas: Record<string, SchemaObject> = {
 	),
 	Adapter: obj(
 		{
-			type: strEnum([...ADAPTER_TYPES]),
+			type: ADAPTER_TYPE,
+			kind: strEnum(["notify", "ticket"], { description: "`notify` posts a message (rule action `notify`); `ticket` opens a ticket per conversation (rule action `create_ticket`)." }),
 			label: str(),
 			description: str(),
 			secretLabel: str({ description: "What the credential is." }),
 			secretHelp: str({ description: "Where to get it." }),
 			needsPairing: bool({ description: "Telegram: a chat must be paired (POST /connections/{id}/pair) before anything is sent." }),
+			optionFields: arr(
+				obj(
+					{
+						key: strEnum(["repo", "teamId"]),
+						label: str(),
+						help: str(),
+						placeholder: str(),
+						required: bool(),
+					},
+					["key", "label", "help", "placeholder", "required"],
+				),
+				{ description: "Settings a connection needs beside the credential, sent in `options` (GitHub Issues: `repo`)." },
+			),
+			preview: bool({ description: "Built but not offered yet; listed only when the deployment turns it on." }),
 			installed: bool(),
 		},
-		["type", "label", "description", "secretLabel", "secretHelp", "installed"],
+		["type", "kind", "label", "description", "secretLabel", "secretHelp", "installed"],
 	),
 	Connection: obj(
 		{
 			id: str({ description: "`con_` and 24 hex characters." }),
-			adapter: strEnum([...ADAPTER_TYPES]),
+			adapter: ADAPTER_TYPE,
 			name: str(),
 			mailboxes: nullable(arr(str({ description: "Mailboxes whose rules may use it; null for every mailbox." }))),
 			status: strEnum(["active", "paused"]),
@@ -1527,7 +1556,28 @@ const schemas: Record<string, SchemaObject> = {
 	ConnectionOptions: obj({
 		chatId: str({ description: "Telegram: the paired chat (a user or group id, or a channel's @name)." }),
 		chatName: str({ description: "Telegram: the chat's name when it was paired." }),
+		repo: str({ description: "GitHub Issues: the repository issues go to, `owner/name`. Required for GitHub Issues." }),
+		teamId: str({ description: "A team's id (a UUID), for adapters that need one." }),
 	}),
+	Ticket: obj(
+		{
+			id: str({ description: "`tkt_` and 20 hex characters." }),
+			state: strEnum(["pending", "searching", "creating", "linked", "failed"], {
+				description:
+					"`pending`: waiting to be created; `creating`: a create was sent; `searching`: looking for an issue a create may have made, before creating again; `linked`: the issue exists; `failed`: given up (retry it).",
+			}),
+			remoteKey: nullable(str({ description: "The issue's key, such as `#12`." })),
+			url: nullable(str()),
+			subject: str(),
+			mailbox: str(),
+			deliveredTo: str({ description: "The address the conversation was delivered to. Replies to it are kept apart per address." }),
+			lastError: nullable(str()),
+			comments: obj({ sent: int(), pending: int(), failed: int() }, ["sent", "pending", "failed"]),
+			createdAt: str(),
+			updatedAt: str(),
+		},
+		["id", "state", "remoteKey", "url", "subject", "mailbox", "deliveredTo", "lastError", "comments", "createdAt", "updatedAt"],
+	),
 	TelegramChat: obj({ id: str(), name: str(), type: str({ description: "private, group, supergroup or channel." }) }, ["id", "name", "type"]),
 	NotifyDelivery: obj(
 		{
@@ -1832,8 +1882,9 @@ const schemas: Record<string, SchemaObject> = {
 			workersAiExceptions: arr(str()),
 			disabledRoles: arr(str()),
 			embeddingsMode: strEnum(["gateway", "workers-ai", "off"]),
+			injectionScanner: strEnum(["gateway", "workers-ai"], { description: "Where the prompt-injection check runs while a gateway is active." }),
 		},
-		["gatewayProviderId", "models", "fallbackToWorkersAi", "workersAiExceptions", "disabledRoles", "embeddingsMode"],
+		["gatewayProviderId", "models", "fallbackToWorkersAi", "workersAiExceptions", "disabledRoles", "embeddingsMode", "injectionScanner"],
 	),
 	AiRoleProblem: obj({ role: strEnum(AI_ROLES), reason: str() }, ["role", "reason"]),
 	WorkersAiCap: obj({ value: nullable(bool()), source: strEnum(["provider", "hint", "probe"]) }, ["value", "source"]),
@@ -1868,7 +1919,7 @@ const schemas: Record<string, SchemaObject> = {
 						modelId: str(),
 						defaultModelId: str(),
 						source: strEnum(["admin", "env", "default"], { description: "admin: picked in settings; env: SUMMARY_MODEL; default: built in." }),
-						locked: bool({ description: "The prompt-injection scanner: never changeable." }),
+						locked: bool({ description: "Shown, but not changeable. No role is locked today." }),
 					},
 					["role", "modelId", "defaultModelId", "source", "locked"],
 				),
@@ -2171,6 +2222,9 @@ const PATH_PARAM_DESCRIPTIONS: Record<string, string> = {
 	briefId: "Brief id, from GET /api/v1/me/brief.",
 	domain: "Sending domain, e.g. example.com.",
 };
+
+const UNCONFIRMED_PERSON =
+	" Only a signed-in person who may send from the mailbox: an API token or connected app gets 403 `person_required`, so that a message of unknown outcome is never sent again by a program.";
 
 const q = (name: string, schema: SchemaObject, description?: string): ParameterObject => ({
 	name,
@@ -2659,7 +2713,7 @@ function aiProviderRouteDefs(): RouteDef[] {
 			tag: "AI",
 			summary: "Pick models per role, activate a gateway, fallback and embeddings (admin, signed-in person)",
 			description:
-				"With a gateway active every role runs on it, except the prompt-injection scanner (always Workers AI) and embeddings when set to `workers-ai`. " +
+				"With a gateway active every role runs on it, except the ones kept on Workers AI: embeddings (`embeddings: \"workers-ai\"`) and the prompt-injection check (`injectionScanner: \"workers-ai\"`). " +
 				"A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one." +
 				PERSON_ONLY,
 			body: obj({
@@ -2668,6 +2722,7 @@ function aiProviderRouteDefs(): RouteDef[] {
 				default: nullable(str()),
 				fallbackToWorkersAi: bool(),
 				embeddings: strEnum(["gateway", "workers-ai", "off"]),
+				injectionScanner: strEnum(["gateway", "workers-ai"], { description: "`workers-ai` keeps the prompt-injection check on Workers AI while a gateway is active." }),
 			}),
 			responses: { 200: routingOut },
 			errors: [409, 422],
@@ -2720,7 +2775,7 @@ function aiProviderRouteDefs(): RouteDef[] {
 			description:
 				"`models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. " +
 				"Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. " +
-				"The prompt-injection scanner can't be changed. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). " +
+				"The prompt-injection scanner's default is made for that check; another text model finds less. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). " +
 				"`SUMMARY_MODEL` applies only while summaries have no pick here." +
 				PERSON_ONLY,
 			body: obj({ models: loose({}, "Role → model id, or null for the default."), confirmReindex: bool() }, ["models"]),
@@ -4620,6 +4675,13 @@ const routes: RouteDef[] = [
 		tag: "Scheduled sends",
 		summary: "Queued outbound messages",
 		capability: ["read"],
+		query: [
+			q(
+				"status",
+				strEnum(["unconfirmed", "failed"]),
+				"`unconfirmed`: only sends whose outcome is not known and that have had no delivery verdict since. `failed`: only sends given up on in the last seven days whose message is still in Drafts, unchanged. At most 100, newest first. Omit for every entry.",
+			),
+		],
 		responses: { 200: json(arr(ref("ScheduledSend"))) },
 	},
 	{
@@ -4629,7 +4691,7 @@ const routes: RouteDef[] = [
 		tag: "Scheduled sends",
 		summary: "Queue a message (also how Undo Send works)",
 		description:
-			"Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:\"pending_approval\", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body and delivery sends it as the HTML part: a `text` part, given or rendered from `markdown`, is not kept.",
+			"Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:\"pending_approval\", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body, and delivery sends it as the HTML part with a plain-text part made from it. A `text` part you give is not kept. A repeat with the same `Idempotency-Key` gets the first answer again for 24 hours, whatever became of the message since; if that answer was never stored and the message was stopped meanwhile (undone, or cancelled), 409 `send_cancelled`. Neither sends it.",
 		capability: SEND,
 		body: {
 			allOf: [
@@ -4663,6 +4725,7 @@ const routes: RouteDef[] = [
 		operationId: "cancelScheduledSend",
 		tag: "Scheduled sends",
 		summary: "Cancel a queued send (Undo)",
+		description: "The message goes to Drafts. For an entry that is already `failed`, whose message is in Drafts, it only takes the entry off the list.",
 		capability: SEND,
 		responses: { 200: json(ref("Status")) },
 		errors: [409],
@@ -4673,9 +4736,39 @@ const routes: RouteDef[] = [
 		operationId: "sendScheduledNow",
 		tag: "Scheduled sends",
 		summary: "Send a queued message immediately",
+		description:
+			"409: the message is already being sent or has gone, or with `code: not_sent` it was given up on before and is in Drafts. 503: over the send cap, it stays queued. 502 with `code: send_will_retry`: refused for a reason that can pass (a rate limit, sending setup in progress), and it is tried again by itself. 502 with `code: send_failed`: refused for good, or on the third try; the message is in Drafts. 502 with `code: send_unconfirmed`: no clear answer from the provider. The message may have been sent, so do not send it again automatically.",
 		capability: SEND,
 		responses: { 200: json(ref("Status")) },
-		errors: [409, 503],
+		errors: [409, 502, 503],
+	},
+	{
+		method: "POST",
+		path: `${MB}/scheduled-sends/:emailId/send-again`,
+		operationId: "sendUnconfirmedAgain",
+		tag: "Scheduled sends",
+		summary: "Send an unconfirmed message once more (signed-in person)",
+		description:
+			"For a message whose status is `unconfirmed` and that has had no delivery verdict since. `attempts` is the entry's `attempts` as listed: the stored message is sent again as it is, once, and any other request made from the same listing answers 409 `already_handled`. 502 `send_unconfirmed`: no clear answer again. 502 `send_refused`: the provider refused, nothing was sent, the message is still unconfirmed." +
+			UNCONFIRMED_PERSON,
+		capability: SEND,
+		body: obj({ attempts: int({ minimum: 0, description: "The entry's `attempts` as listed." }) }, ["attempts"], { additionalProperties: false }),
+		responses: { 200: json(ref("Status")) },
+		errors: [409, 502, 503],
+	},
+	{
+		method: "POST",
+		path: `${MB}/scheduled-sends/:emailId/mark-sent`,
+		operationId: "markUnconfirmedSent",
+		tag: "Scheduled sends",
+		summary: "Record that an unconfirmed message did arrive (signed-in person)",
+		description:
+			"For a message whose status is `unconfirmed`. It becomes `sent`. `attempts` is the entry's `attempts` as listed; 409 `already_handled` when someone has acted on it since." +
+			UNCONFIRMED_PERSON,
+		capability: SEND,
+		body: obj({ attempts: int({ minimum: 0, description: "The entry's `attempts` as listed." }) }, ["attempts"], { additionalProperties: false }),
+		responses: { 200: json(ref("Status")) },
+		errors: [409],
 	},
 
 	// ---- Senders
@@ -5047,7 +5140,7 @@ const routes: RouteDef[] = [
 		bodyOptional: true,
 		body: obj({ revision: int({ minimum: 1, description: "The revision you reviewed. If it has been revised since, 409 and nothing is sent." }) }),
 		description:
-			"Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final).",
+			"Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final). 502 with `code: send_unconfirmed`: the provider gave no clear answer, so the message may have been sent; don't send it again.",
 		capability: SEND,
 		responses: { 200: json(obj({ approval: ref("SendApproval"), result: loose() }, ["approval"])) },
 		errors: [409],
@@ -6164,7 +6257,7 @@ const routes: RouteDef[] = [
 		operationId: "listConnections",
 		tag: "Integrations",
 		summary: "Connections you can manage",
-		query: [q("adapter", strEnum([...ADAPTER_TYPES])), q("mailbox", str(), "Only connections that cover this mailbox.")],
+		query: [q("adapter", ADAPTER_TYPE), q("mailbox", str(), "Only connections that cover this mailbox.")],
 		responses: { 200: json(arr(ref("Connection"))) },
 	},
 	{
@@ -6172,12 +6265,12 @@ const routes: RouteDef[] = [
 		path: "/api/v1/connections",
 		operationId: "createConnection",
 		tag: "Integrations",
-		summary: "Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic) for some mailboxes",
+		summary: "Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic, a GitHub repository's issues) for some mailboxes",
 		description:
-			"`secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
+			"`secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic); GitHub Issues, a fine-grained access token with Issues read and write on one repository, with `options.repo`. It is stored encrypted and never returned. A rule's `notify` action (or `create_ticket`, for a ticket connection) then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
 		body: obj(
 			{
-				adapter: strEnum([...ADAPTER_TYPES]),
+				adapter: ADAPTER_TYPE,
 				name: str({ minLength: 1, maxLength: 100 }),
 				mailboxes: nullable(arr(str(), { minItems: 1, maxItems: 100 })),
 				secret: str({ minLength: 1, maxLength: 2000 }),
@@ -6239,7 +6332,15 @@ const routes: RouteDef[] = [
 		operationId: "testConnection",
 		tag: "Integrations",
 		summary: "Send a sample notification now",
-		responses: { 200: json(obj({ ok: bool(), status: nullable(int()), error: nullable(str()) }, ["ok", "status", "error"])) },
+		description: "For a ticket connection, a read-only check of the credential and the repository or team instead: no ticket is opened.",
+		responses: {
+			200: json(
+				obj(
+					{ ok: bool(), status: nullable(int()), error: nullable(str()), detail: str({ description: "Ticket connections: what the check found." }) },
+					["ok", "status", "error"],
+				),
+			),
+		},
 		errors: [404, 409],
 	},
 	{
@@ -6260,6 +6361,28 @@ const routes: RouteDef[] = [
 		summary: "Send one notification again now",
 		responses: { 200: json(ref("NotifyDelivery")) },
 		errors: [404],
+	},
+	{
+		method: "GET",
+		path: "/api/v1/connections/:id/tickets",
+		operationId: "listConnectionTickets",
+		tag: "Integrations",
+		summary: "Recent tickets a ticket connection opened, newest first",
+		description: "One ticket per conversation; replies to it are added as comments. Only tickets for mailboxes the connection covers now.",
+		query: [q("limit", int({ minimum: 1, maximum: 200 }), "Default 50.")],
+		responses: { 200: json(arr(ref("Ticket"))) },
+		errors: [404, 422],
+	},
+	{
+		method: "POST",
+		path: "/api/v1/connections/:id/tickets/:ticketId/retry",
+		operationId: "retryConnectionTicket",
+		tag: "Integrations",
+		summary: "Try a failed ticket again now",
+		description:
+			"A ticket whose create may have reached the service is looked for first. The exception: when `lastError` says CloudMail cannot check for a duplicate, look in the repository before retrying, because that retry opens a new issue. For a linked ticket, its failed replies are sent again.",
+		responses: { 200: json(ref("Ticket")) },
+		errors: [404, 409, 422],
 	},
 	{
 		method: "POST",
