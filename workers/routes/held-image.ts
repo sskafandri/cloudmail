@@ -15,20 +15,24 @@ import type { ApprovalRecord } from "../durableObject/approvals";
 import { getMailboxStub } from "../lib/email-helpers";
 import { getImageProxySecret } from "../lib/image-proxy";
 import { verifyHeldAttachment } from "../../shared/held-attachment";
+import { isCurrentPartSignature } from "../../shared/part-signature";
 import { serveHeldPart } from "./approvals";
 
 const NOT_FOUND = () => new Response(JSON.stringify({ error: "Attachment not found" }), { status: 404, headers: { "Content-Type": "application/json" } });
 
 export async function handleHeldImage(c: Context<{ Bindings: Env }>): Promise<Response> {
-	const mailbox = decodeURIComponent(c.req.param("mailbox") ?? "").toLowerCase();
+	// Hono already decodes path parameters. Decoding again can throw on a
+	// malformed escape or on a literal percent in the mailbox name.
+	const mailbox = (c.req.param("mailbox") ?? "").toLowerCase();
 	const approvalId = c.req.param("approval") ?? "";
 	const m = c.req.param("m") ?? "";
 	const a = c.req.param("a") ?? "";
 	const sig = c.req.query("sig") ?? "";
 	if (!mailbox || !/^apr_[a-z0-9]+$/i.test(approvalId) || !/^\d{1,3}$/.test(m) || !/^\d{1,3}$/.test(a) || !sig) return NOT_FOUND();
 
-	// Check the signature before touching the mailbox, so an unsigned request
-	// costs no Durable Object call.
+	// Check the signature before touching the mailbox, and its form before the
+	// key is looked up, so an unsigned request costs no Durable Object call.
+	if (!isCurrentPartSignature(sig)) return NOT_FOUND();
 	let ok = false;
 	try {
 		ok = await verifyHeldAttachment(await getImageProxySecret(c.env), { mailbox, approvalId, messageIndex: Number(m), attachmentIndex: Number(a) }, sig);

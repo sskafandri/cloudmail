@@ -267,7 +267,8 @@
 											],
 											"enum": [
 												"user",
-												"service"
+												"service",
+												null
 											]
 										},
 										"authMode": {
@@ -1635,7 +1636,7 @@
 					"AI"
 				],
 				"summary": "Pick models per role, activate a gateway, fallback and embeddings (admin, signed-in person)",
-				"description": "With a gateway active every role runs on it, except the prompt-injection scanner (always Workers AI) and embeddings when set to `workers-ai`. A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.",
+				"description": "With a gateway active every role runs on it, except the ones kept on Workers AI: embeddings (`embeddings: \"workers-ai\"`) and the prompt-injection check (`injectionScanner: \"workers-ai\"`). A pick that fails its role's check (tools for agent chat and auto-draft, JSON for triage) is refused with 422 `capability_check_failed` and `problems`, as is activating while any role has one. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.",
 				"requestBody": {
 					"required": true,
 					"content": {
@@ -1671,6 +1672,14 @@
 											"workers-ai",
 											"off"
 										]
+									},
+									"injectionScanner": {
+										"type": "string",
+										"enum": [
+											"gateway",
+											"workers-ai"
+										],
+										"description": "`workers-ai` keeps the prompt-injection check on Workers AI while a gateway is active."
 									}
 								}
 							}
@@ -1881,7 +1890,7 @@
 					"AI"
 				],
 				"summary": "Pick the Workers AI model per role (admin, signed-in person)",
-				"description": "`models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. The prompt-injection scanner can't be changed. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). `SUMMARY_MODEL` applies only while summaries have no pick here. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.",
+				"description": "`models` maps a role to a `@cf/…` or `@hf/…` id, or null for the default. Used whenever a role runs on Workers AI: no active gateway, an exception, or fallback. Checked like gateway picks: agent chat and auto-draft need verified function calling, triage verified JSON mode (run Test first when the catalogue doesn't say), embeddings a 1024-dimension embedding model. The prompt-injection scanner's default is made for that check; another text model finds less. Changing the embeddings model re-indexes every mailbox, so it needs `confirmReindex: true` (else 422 `reindex_confirm_required`). `SUMMARY_MODEL` applies only while summaries have no pick here. Changes need a signed-in person: an API token or connected app gets 403 `person_required`.",
 				"requestBody": {
 					"required": true,
 					"content": {
@@ -3947,6 +3956,284 @@
 				"x-token-scope": "mailboxes:manage"
 			}
 		},
+		"/api/v1/mailboxes/{mailboxId}/look": {
+			"put": {
+				"operationId": "updateMailboxLook",
+				"tags": [
+					"Mailboxes"
+				],
+				"summary": "Change a mailbox's picture and internal name",
+				"description": "Shown inside the app to everyone with the mailbox, never to recipients. Omitted fields are unchanged. Any kind here removes an uploaded picture; to set one, upload it. look is null when nothing is chosen.",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": [
+											"string",
+											"null"
+										],
+										"maxLength": 60
+									},
+									"kind": {
+										"type": "string",
+										"enum": [
+											"auto",
+											"icon",
+											"text"
+										]
+									},
+									"icon": {
+										"type": [
+											"string",
+											"null"
+										],
+										"enum": [
+											"support",
+											"hello",
+											"ops",
+											"tech",
+											"team",
+											"people",
+											"billing",
+											"sales",
+											"marketing",
+											"security",
+											"legal",
+											"updates",
+											"test",
+											"bot",
+											"shop",
+											"mail",
+											"star",
+											"heart",
+											"home",
+											"globe",
+											"rocket",
+											"camera",
+											"book",
+											"calendar",
+											"truck",
+											"gift",
+											"music",
+											"code",
+											"phone",
+											"flag",
+											"lightbulb",
+											"graduation",
+											null
+										]
+									},
+									"text": {
+										"type": [
+											"string",
+											"null"
+										],
+										"description": "One or two letters, or an emoji."
+									},
+									"color": {
+										"type": [
+											"string",
+											"null"
+										],
+										"pattern": "^#[0-9a-fA-F]{6}$"
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"look": {
+											"anyOf": [
+												{
+													"$ref": "#/components/schemas/MailboxLook"
+												},
+												{
+													"type": "null"
+												}
+											]
+										}
+									},
+									"required": [
+										"look"
+									]
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mailboxes:manage",
+				"x-mailbox-capability": [
+					"manageSettings"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/look/image": {
+			"put": {
+				"operationId": "putMailboxLookImage",
+				"tags": [
+					"Mailboxes"
+				],
+				"summary": "Upload a mailbox's picture, base64",
+				"description": "PNG, JPEG or WebP, up to 256 KB. Square works best.",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"content": {
+										"type": "string"
+									}
+								},
+								"required": [
+									"content"
+								]
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"look": {
+											"anyOf": [
+												{
+													"$ref": "#/components/schemas/MailboxLook"
+												},
+												{
+													"type": "null"
+												}
+											]
+										}
+									},
+									"required": [
+										"look"
+									]
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mailboxes:manage",
+				"x-mailbox-capability": [
+					"manageSettings"
+				]
+			},
+			"get": {
+				"operationId": "getMailboxLookImage",
+				"tags": [
+					"Mailboxes"
+				],
+				"summary": "A mailbox's uploaded picture",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "v",
+						"in": "query",
+						"required": false,
+						"description": "Version, from imageUrl. Lets the response be cached.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "The picture",
+						"content": {
+							"image/*": {
+								"schema": {
+									"type": "string",
+									"contentMediaType": "image/*"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					}
+				},
+				"x-token-scope": "mail:read"
+			}
+		},
 		"/api/v1/mailboxes/{mailboxId}/state": {
 			"get": {
 				"operationId": "getMailboxState",
@@ -5219,7 +5506,8 @@
 										],
 										"enum": [
 											"high",
-											"low"
+											"low",
+											null
 										]
 									}
 								},
@@ -11382,6 +11670,19 @@
 						"schema": {
 							"type": "string"
 						}
+					},
+					{
+						"name": "status",
+						"in": "query",
+						"required": false,
+						"description": "`unconfirmed`: only sends whose outcome is not known and that have had no delivery verdict since. `failed`: only sends given up on in the last seven days whose message is still in Drafts, unchanged. At most 100, newest first. Omit for every entry.",
+						"schema": {
+							"type": "string",
+							"enum": [
+								"unconfirmed",
+								"failed"
+							]
+						}
 					}
 				],
 				"responses": {
@@ -11419,7 +11720,7 @@
 					"Scheduled sends"
 				],
 				"summary": "Queue a message (also how Undo Send works)",
-				"description": "Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:\"pending_approval\", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body and delivery sends it as the HTML part: a `text` part, given or rendered from `markdown`, is not kept.",
+				"description": "Same body as sending, plus exactly one of `send_at` or `delay_seconds`. `reply_to_email_id` derives threading server-side. Held for approval: an API token or OAuth app on a mailbox whose `agentSend.mode` is `approve` (the default), or one without `mail:send:auto` on an `auto` mailbox, gets 202 `{status:\"pending_approval\", approval_id, approval_url}` and nothing is sent until a person approves it. `draft_only` refuses with 403. Browser sessions are never held. A held message keeps its send time and is queued on approval. A queued message keeps one body, and delivery sends it as the HTML part with a plain-text part made from it. A `text` part you give is not kept. A repeat with the same `Idempotency-Key` gets the first answer again for 24 hours, whatever became of the message since; if that answer was never stored and the message was stopped meanwhile (undone, or cancelled), 409 `send_cancelled`. Neither sends it.",
 				"parameters": [
 					{
 						"name": "mailboxId",
@@ -11583,6 +11884,7 @@
 					"Scheduled sends"
 				],
 				"summary": "Cancel a queued send (Undo)",
+				"description": "The message goes to Drafts. For an entry that is already `failed`, whose message is in Drafts, it only takes the entry off the list.",
 				"parameters": [
 					{
 						"name": "mailboxId",
@@ -11641,6 +11943,7 @@
 					"Scheduled sends"
 				],
 				"summary": "Send a queued message immediately",
+				"description": "409: the message is already being sent or has gone, or with `code: not_sent` it was given up on before and is in Drafts. 503: over the send cap, it stays queued. 502 with `code: send_will_retry`: refused for a reason that can pass (a rate limit, sending setup in progress), and it is tried again by itself. 502 with `code: send_failed`: refused for good, or on the third try; the message is in Drafts. 502 with `code: send_unconfirmed`: no clear answer from the provider. The message may have been sent, so do not send it again automatically.",
 				"parameters": [
 					{
 						"name": "mailboxId",
@@ -11707,8 +12010,183 @@
 					"409": {
 						"$ref": "#/components/responses/IdempotencyConflict"
 					},
+					"502": {
+						"$ref": "#/components/responses/BadGateway"
+					},
 					"503": {
 						"$ref": "#/components/responses/ServiceUnavailable"
+					}
+				},
+				"x-token-scope": "mail:send",
+				"x-mailbox-capability": [
+					"sendAs",
+					"sendOnBehalf"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/scheduled-sends/{emailId}/send-again": {
+			"post": {
+				"operationId": "sendUnconfirmedAgain",
+				"tags": [
+					"Scheduled sends"
+				],
+				"summary": "Send an unconfirmed message once more (signed-in person)",
+				"description": "For a message whose status is `unconfirmed` and that has had no delivery verdict since. `attempts` is the entry's `attempts` as listed: the stored message is sent again as it is, once, and any other request made from the same listing answers 409 `already_handled`. 502 `send_unconfirmed`: no clear answer again. 502 `send_refused`: the provider refused, nothing was sent, the message is still unconfirmed. Only a signed-in person who may send from the mailbox: an API token or connected app gets 403 `person_required`, so that a message of unknown outcome is never sent again by a program.",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "emailId",
+						"in": "path",
+						"required": true,
+						"description": "Message id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"attempts": {
+										"type": "integer",
+										"minimum": 0,
+										"description": "The entry's `attempts` as listed."
+									}
+								},
+								"required": [
+									"attempts"
+								],
+								"additionalProperties": false
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Status"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"502": {
+						"$ref": "#/components/responses/BadGateway"
+					},
+					"503": {
+						"$ref": "#/components/responses/ServiceUnavailable"
+					}
+				},
+				"x-token-scope": "mail:send",
+				"x-mailbox-capability": [
+					"sendAs",
+					"sendOnBehalf"
+				]
+			}
+		},
+		"/api/v1/mailboxes/{mailboxId}/scheduled-sends/{emailId}/mark-sent": {
+			"post": {
+				"operationId": "markUnconfirmedSent",
+				"tags": [
+					"Scheduled sends"
+				],
+				"summary": "Record that an unconfirmed message did arrive (signed-in person)",
+				"description": "For a message whose status is `unconfirmed`. It becomes `sent`. `attempts` is the entry's `attempts` as listed; 409 `already_handled` when someone has acted on it since. Only a signed-in person who may send from the mailbox: an API token or connected app gets 403 `person_required`, so that a message of unknown outcome is never sent again by a program.",
+				"parameters": [
+					{
+						"name": "mailboxId",
+						"in": "path",
+						"required": true,
+						"description": "Mailbox address, e.g. support@example.com (URL-encoded).",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "emailId",
+						"in": "path",
+						"required": true,
+						"description": "Message id.",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"properties": {
+									"attempts": {
+										"type": "integer",
+										"minimum": 0,
+										"description": "The entry's `attempts` as listed."
+									}
+								},
+								"required": [
+									"attempts"
+								],
+								"additionalProperties": false
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Status"
+								}
+							}
+						}
+					},
+					"400": {
+						"$ref": "#/components/responses/BadRequest"
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
 					}
 				},
 				"x-token-scope": "mail:send",
@@ -13724,7 +14202,7 @@
 					"Approvals"
 				],
 				"summary": "Edit a pending held message; the result replaces what will be sent",
-				"description": "Single-message approvals only. A new body passes the same verifier an agent's does, and the verified result is stored and returned, so the preview stays exactly what approve sends. Pass `revision` so an edit never lands on a version you have not seen. Same deciding rules as approve.",
+				"description": "Single-message approvals only. A new body passes the same draft check an agent's does, and the result is stored and returned, so the preview stays exactly what approve sends. If the check gives no answer within 10 seconds, the text is stored as written and `edit_unchecked` is true. Pass `revision` so an edit never lands on a version you have not seen. Same deciding rules as approve.",
 				"parameters": [
 					{
 						"name": "mailboxId",
@@ -13943,7 +14421,7 @@
 					"Approvals"
 				],
 				"summary": "Approve and send a held message exactly as stored, at most once",
-				"description": "Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final).",
+				"description": "Sends the stored message (what GET shows); edit first with PATCH. Pass `revision` (from GET) so an approve after the requester revised it is refused with 409 instead of sending text you did not see. A second approve returns 409 and sends nothing. Deciding needs a signed-in browser session, or an API token with `approvals:manage` that is not the requester or in its lineage (403 `self_approval`); OAuth apps can never decide (403 `person_required`). A provider refusal before acceptance is `failed` (retryable); an ambiguous error is `sent_unconfirmed` (502, final). 502 with `code: send_unconfirmed`: the provider gave no clear answer, so the message may have been sent; don't send it again.",
 				"parameters": [
 					{
 						"name": "mailboxId",
@@ -14058,7 +14536,7 @@
 					"Approvals"
 				],
 				"summary": "Revise your own pending send in place",
-				"description": "For the credential that asked for the send (the same API token or OAuth app that got `pending_approval`): replace its recipients, subject or body. The same item is updated and its `revision` goes up; it stays pending and a person still approves it. Not a decision, so `approvals:manage` is not needed, and a different credential gets 403. The body passes the same verifier as a fresh send, and agent-inbox recipient limits apply. Single-message approvals only.",
+				"description": "For the credential that asked for the send (the same API token or OAuth app that got `pending_approval`): replace its recipients, subject or body. The same item is updated and its `revision` goes up; it stays pending and a person still approves it. Not a decision, so `approvals:manage` is not needed, and a different credential gets 403. The body passes the same draft check as a fresh send, and agent-inbox recipient limits apply. If the check gives no answer within 10 seconds, the text is stored as written and `edit_unchecked` is true. Single-message approvals only.",
 				"parameters": [
 					{
 						"name": "mailboxId",
@@ -19255,6 +19733,7 @@
 															"message.reply_received",
 															"message.sent",
 															"message.delivery_failed",
+															"message.delivery_unconfirmed",
 															"message.bounced",
 															"message.opened",
 															"message.clicked",
@@ -19449,13 +19928,8 @@
 						"required": false,
 						"schema": {
 							"type": "string",
-							"enum": [
-								"discord",
-								"slack",
-								"telegram",
-								"teams",
-								"ntfy"
-							]
+							"maxLength": 40,
+							"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
 						}
 					},
 					{
@@ -19496,8 +19970,8 @@
 				"tags": [
 					"Integrations"
 				],
-				"summary": "Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic) for some mailboxes",
-				"description": "`secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic). It is stored encrypted and never returned. A rule's `notify` action then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
+				"summary": "Connect a destination (a Discord or Slack channel, a Telegram chat, a Teams channel, an ntfy topic, a GitHub repository's issues) for some mailboxes",
+				"description": "`secret` is the adapter's credential: Discord, the channel webhook URL; Slack, the incoming webhook URL; Telegram, the bot token (then pair a chat); Teams, the Workflows URL; ntfy, the topic URL (`?auth=` for a protected topic); GitHub Issues, a fine-grained access token with Issues read and write on one repository, with `options.repo`. It is stored encrypted and never returned. A rule's `notify` action (or `create_ticket`, for a ticket connection) then names the connection's id. `mailboxes: null` (every mailbox) needs an administrator.",
 				"requestBody": {
 					"required": true,
 					"content": {
@@ -19507,13 +19981,8 @@
 								"properties": {
 									"adapter": {
 										"type": "string",
-										"enum": [
-											"discord",
-											"slack",
-											"telegram",
-											"teams",
-											"ntfy"
-										]
+										"maxLength": 40,
+										"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
 									},
 									"name": {
 										"type": "string",
@@ -19836,6 +20305,7 @@
 					"Integrations"
 				],
 				"summary": "Send a sample notification now",
+				"description": "For a ticket connection, a read-only check of the credential and the repository or team instead: no ticket is opened.",
 				"parameters": [
 					{
 						"name": "id",
@@ -19869,6 +20339,10 @@
 												"string",
 												"null"
 											]
+										},
+										"detail": {
+											"type": "string",
+											"description": "Ticket connections: what the check found."
 										}
 									},
 									"required": [
@@ -20003,6 +20477,124 @@
 				"x-token-scope": "webhooks:manage"
 			}
 		},
+		"/api/v1/connections/{id}/tickets": {
+			"get": {
+				"operationId": "listConnectionTickets",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Recent tickets a ticket connection opened, newest first",
+				"description": "One ticket per conversation; replies to it are added as comments. Only tickets for mailboxes the connection covers now.",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "limit",
+						"in": "query",
+						"required": false,
+						"description": "Default 50.",
+						"schema": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 200
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "array",
+									"items": {
+										"$ref": "#/components/schemas/Ticket"
+									}
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
+		"/api/v1/connections/{id}/tickets/{ticketId}/retry": {
+			"post": {
+				"operationId": "retryConnectionTicket",
+				"tags": [
+					"Integrations"
+				],
+				"summary": "Try a failed ticket again now",
+				"description": "A ticket whose create may have reached the service is looked for first. The exception: when `lastError` says CloudMail cannot check for a duplicate, look in the repository before retrying, because that retry opens a new issue. For a linked ticket, its failed replies are sent again.",
+				"parameters": [
+					{
+						"name": "id",
+						"in": "path",
+						"required": true,
+						"description": "Resource id.",
+						"schema": {
+							"type": "string"
+						}
+					},
+					{
+						"name": "ticketId",
+						"in": "path",
+						"required": true,
+						"description": "ticketId",
+						"schema": {
+							"type": "string"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"description": "OK",
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Ticket"
+								}
+							}
+						}
+					},
+					"401": {
+						"$ref": "#/components/responses/Unauthorized"
+					},
+					"403": {
+						"$ref": "#/components/responses/Forbidden"
+					},
+					"404": {
+						"$ref": "#/components/responses/NotFound"
+					},
+					"409": {
+						"$ref": "#/components/responses/Conflict"
+					},
+					"422": {
+						"$ref": "#/components/responses/Unprocessable"
+					}
+				},
+				"x-token-scope": "webhooks:manage"
+			}
+		},
 		"/api/v1/connections/{id}/adopt": {
 			"post": {
 				"operationId": "adoptConnection",
@@ -20129,6 +20721,7 @@
 												"message.reply_received",
 												"message.sent",
 												"message.delivery_failed",
+												"message.delivery_unconfirmed",
 												"message.bounced",
 												"message.opened",
 												"message.clicked",
@@ -20405,6 +20998,7 @@
 												"message.reply_received",
 												"message.sent",
 												"message.delivery_failed",
+												"message.delivery_unconfirmed",
 												"message.bounced",
 												"message.opened",
 												"message.clicked",
@@ -20507,6 +21101,7 @@
 												"message.reply_received",
 												"message.sent",
 												"message.delivery_failed",
+												"message.delivery_unconfirmed",
 												"message.bounced",
 												"message.opened",
 												"message.clicked",
@@ -21711,6 +22306,7 @@
 															"message.reply_received",
 															"message.sent",
 															"message.delivery_failed",
+															"message.delivery_unconfirmed",
 															"message.bounced",
 															"message.opened",
 															"message.clicked",
@@ -22362,6 +22958,7 @@
 													"message.reply_received",
 													"message.sent",
 													"message.delivery_failed",
+													"message.delivery_unconfirmed",
 													"message.bounced",
 													"message.opened",
 													"message.clicked",
@@ -22428,6 +23025,7 @@
 								"message.reply_received",
 								"message.sent",
 								"message.delivery_failed",
+								"message.delivery_unconfirmed",
 								"message.bounced",
 								"message.opened",
 								"message.clicked",
@@ -22582,6 +23180,7 @@
 								"message.reply_received",
 								"message.sent",
 								"message.delivery_failed",
+								"message.delivery_unconfirmed",
 								"message.bounced",
 								"message.opened",
 								"message.clicked",
@@ -22747,6 +23346,7 @@
 							"message.reply_received",
 							"message.sent",
 							"message.delivery_failed",
+							"message.delivery_unconfirmed",
 							"message.bounced",
 							"message.opened",
 							"message.clicked",
@@ -23677,7 +24277,8 @@
 						],
 						"enum": [
 							"env",
-							"connection"
+							"connection",
+							null
 						],
 						"description": "env: the CF_API_TOKEN secret, which always wins."
 					},
@@ -23700,7 +24301,8 @@
 						],
 						"enum": [
 							"user",
-							"account"
+							"account",
+							null
 						]
 					},
 					"last4": {
@@ -23852,7 +24454,8 @@
 						],
 						"enum": [
 							"solo",
-							"unlimited"
+							"unlimited",
+							null
 						],
 						"description": "Solo covers one mail domain; Unlimited every domain. A licence from before plans reads as unlimited."
 					},
@@ -24675,6 +25278,10 @@
 							"integer"
 						],
 						"description": "Refused at delivery; no blob stored."
+					},
+					"url": {
+						"type": "string",
+						"description": "Only for an image the body shows with `cid:`: a signed path that serves it without a session, for the web app's sandboxed message frame. Expires within two days."
 					}
 				},
 				"required": [
@@ -24806,7 +25413,8 @@
 						],
 						"enum": [
 							"high",
-							"low"
+							"low",
+							null
 						]
 					},
 					"snoozed_until": {
@@ -24825,7 +25433,8 @@
 							"sent",
 							"delivered",
 							"failed",
-							"bounced"
+							"bounced",
+							null
 						]
 					},
 					"opened_at": {
@@ -26176,7 +26785,8 @@
 						"enum": [
 							"local",
 							"cloudflare",
-							"local+cloudflare"
+							"local+cloudflare",
+							null
 						]
 					},
 					"provider_status": {
@@ -26778,6 +27388,16 @@
 					"domain": {
 						"type": "string"
 					},
+					"look": {
+						"anyOf": [
+							{
+								"$ref": "#/components/schemas/MailboxLook"
+							},
+							{
+								"type": "null"
+							}
+						]
+					},
 					"settings": {
 						"$ref": "#/components/schemas/MailboxSettings"
 					}
@@ -26786,6 +27406,98 @@
 					"id",
 					"email",
 					"name"
+				]
+			},
+			"MailboxLook": {
+				"type": "object",
+				"properties": {
+					"name": {
+						"type": [
+							"string",
+							"null"
+						],
+						"description": "Internal name. Never sent; the From name is settings.fromName."
+					},
+					"kind": {
+						"type": "string",
+						"enum": [
+							"auto",
+							"icon",
+							"text",
+							"image"
+						],
+						"description": "auto: an icon chosen from the address."
+					},
+					"icon": {
+						"type": [
+							"string",
+							"null"
+						],
+						"enum": [
+							"support",
+							"hello",
+							"ops",
+							"tech",
+							"team",
+							"people",
+							"billing",
+							"sales",
+							"marketing",
+							"security",
+							"legal",
+							"updates",
+							"test",
+							"bot",
+							"shop",
+							"mail",
+							"star",
+							"heart",
+							"home",
+							"globe",
+							"rocket",
+							"camera",
+							"book",
+							"calendar",
+							"truck",
+							"gift",
+							"music",
+							"code",
+							"phone",
+							"flag",
+							"lightbulb",
+							"graduation",
+							null
+						]
+					},
+					"text": {
+						"type": [
+							"string",
+							"null"
+						],
+						"description": "One or two letters, or an emoji."
+					},
+					"color": {
+						"type": [
+							"string",
+							"null"
+						],
+						"description": "Hex. Null: the domain's colour."
+					},
+					"imageUrl": {
+						"type": [
+							"string",
+							"null"
+						],
+						"description": "Path of the uploaded picture; needs access to the mailbox."
+					}
+				},
+				"required": [
+					"name",
+					"kind",
+					"icon",
+					"text",
+					"color",
+					"imageUrl"
 				]
 			},
 			"MailboxSettings": {
@@ -27061,7 +27773,8 @@
 							"user",
 							"rule",
 							"heuristic",
-							"ai"
+							"ai",
+							null
 						],
 						"description": "Who applied it; null means a person."
 					}
@@ -27247,7 +27960,8 @@
 							"notification",
 							"billing",
 							"spam",
-							"other"
+							"other",
+							null
 						]
 					},
 					"sender_confidence": {
@@ -27258,7 +27972,8 @@
 						"enum": [
 							"high",
 							"medium",
-							"low"
+							"low",
+							null
 						]
 					},
 					"verdict": {
@@ -27311,9 +28026,12 @@
 						"type": "string",
 						"enum": [
 							"pending",
+							"sending",
 							"sent",
-							"failed"
-						]
+							"failed",
+							"unconfirmed"
+						],
+						"description": "`unconfirmed`: the mail provider gave no clear answer, so it is not known whether the message was sent. It is not sent again automatically; a person decides in the app."
 					},
 					"attempts": {
 						"type": "integer"
@@ -27470,13 +28188,14 @@
 							"forward",
 							"copy_to_mailbox",
 							"reply_with_template",
-							"notify"
+							"notify",
+							"create_ticket"
 						]
 					},
 					"value": {
 						"type": "string",
 						"maxLength": 254,
-						"description": "Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read."
+						"description": "Folder id, label id, `high`/`low`, or an address. `forward` needs a confirmed forward address of this mailbox; `copy_to_mailbox` another mailbox here that you can read. `notify` and `create_ticket` take a connection id (`con_…`) that covers this mailbox: a chat connection for `notify`, a ticket connection (GitHub Issues) for `create_ticket`. `create_ticket` opens one ticket per conversation and adds replies as comments; it is for `received` and `reply_received` rules only, and it never acts on automated mail, list mail or mail from ticket systems (github.com, linear.app, atlassian.net, zendesk.com), whatever the rule's `unless` conditions say."
 					}
 				},
 				"required": [
@@ -27795,13 +28514,16 @@
 				"properties": {
 					"type": {
 						"type": "string",
+						"maxLength": 40,
+						"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
+					},
+					"kind": {
+						"type": "string",
 						"enum": [
-							"discord",
-							"slack",
-							"telegram",
-							"teams",
-							"ntfy"
-						]
+							"notify",
+							"ticket"
+						],
+						"description": "`notify` posts a message (rule action `notify`); `ticket` opens a ticket per conversation (rule action `create_ticket`)."
 					},
 					"label": {
 						"type": "string"
@@ -27821,12 +28543,52 @@
 						"type": "boolean",
 						"description": "Telegram: a chat must be paired (POST /connections/{id}/pair) before anything is sent."
 					},
+					"optionFields": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"key": {
+									"type": "string",
+									"enum": [
+										"repo",
+										"teamId"
+									]
+								},
+								"label": {
+									"type": "string"
+								},
+								"help": {
+									"type": "string"
+								},
+								"placeholder": {
+									"type": "string"
+								},
+								"required": {
+									"type": "boolean"
+								}
+							},
+							"required": [
+								"key",
+								"label",
+								"help",
+								"placeholder",
+								"required"
+							]
+						},
+						"description": "Settings a connection needs beside the credential, sent in `options` (GitHub Issues: `repo`)."
+					},
+					"preview": {
+						"type": "boolean",
+						"description": "Built but not offered yet; listed only when the deployment turns it on."
+					},
 					"installed": {
 						"type": "boolean"
 					}
 				},
 				"required": [
 					"type",
+					"kind",
 					"label",
 					"description",
 					"secretLabel",
@@ -27843,13 +28605,8 @@
 					},
 					"adapter": {
 						"type": "string",
-						"enum": [
-							"discord",
-							"slack",
-							"telegram",
-							"teams",
-							"ntfy"
-						]
+						"maxLength": 40,
+						"description": "The adapter, from GET /api/v1/adapters: `discord`, `slack`, `telegram`, `teams`, `ntfy`, `github`, or another this deployment offers."
 					},
 					"name": {
 						"type": "string"
@@ -27919,8 +28676,103 @@
 					"chatName": {
 						"type": "string",
 						"description": "Telegram: the chat's name when it was paired."
+					},
+					"repo": {
+						"type": "string",
+						"description": "GitHub Issues: the repository issues go to, `owner/name`. Required for GitHub Issues."
+					},
+					"teamId": {
+						"type": "string",
+						"description": "A team's id (a UUID), for adapters that need one."
 					}
 				}
+			},
+			"Ticket": {
+				"type": "object",
+				"properties": {
+					"id": {
+						"type": "string",
+						"description": "`tkt_` and 20 hex characters."
+					},
+					"state": {
+						"type": "string",
+						"enum": [
+							"pending",
+							"searching",
+							"creating",
+							"linked",
+							"failed"
+						],
+						"description": "`pending`: waiting to be created; `creating`: a create was sent; `searching`: looking for an issue a create may have made, before creating again; `linked`: the issue exists; `failed`: given up (retry it)."
+					},
+					"remoteKey": {
+						"type": [
+							"string",
+							"null"
+						],
+						"description": "The issue's key, such as `#12`."
+					},
+					"url": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"subject": {
+						"type": "string"
+					},
+					"mailbox": {
+						"type": "string"
+					},
+					"deliveredTo": {
+						"type": "string",
+						"description": "The address the conversation was delivered to. Replies to it are kept apart per address."
+					},
+					"lastError": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"comments": {
+						"type": "object",
+						"properties": {
+							"sent": {
+								"type": "integer"
+							},
+							"pending": {
+								"type": "integer"
+							},
+							"failed": {
+								"type": "integer"
+							}
+						},
+						"required": [
+							"sent",
+							"pending",
+							"failed"
+						]
+					},
+					"createdAt": {
+						"type": "string"
+					},
+					"updatedAt": {
+						"type": "string"
+					}
+				},
+				"required": [
+					"id",
+					"state",
+					"remoteKey",
+					"url",
+					"subject",
+					"mailbox",
+					"deliveredTo",
+					"lastError",
+					"comments",
+					"createdAt",
+					"updatedAt"
+				]
 			},
 			"TelegramChat": {
 				"type": "object",
@@ -28562,6 +29414,10 @@
 						},
 						"description": "What approving produced: the Sent row and provider id of each message. Empty until it is sent."
 					},
+					"edit_unchecked": {
+						"type": "boolean",
+						"description": "true: the draft check gave no answer when the text was last changed, so it was stored as written. A signed-in person has to approve it; an API token gets 403 `person_required`. Saving the text again checks it again."
+					},
 					"editable": {
 						"type": "boolean",
 						"description": "A pending single message can be edited with PATCH, or revised by its requester with POST …/revise."
@@ -28584,7 +29440,8 @@
 						],
 						"enum": [
 							"requester",
-							"reviewer"
+							"reviewer",
+							null
 						],
 						"description": "requester: the agent revised its own send; reviewer: a person edited it."
 					},
@@ -28902,7 +29759,8 @@
 						"enum": [
 							"small",
 							"mid",
-							"strong"
+							"strong",
+							null
 						]
 					},
 					"custom": {
@@ -29184,6 +30042,14 @@
 							"workers-ai",
 							"off"
 						]
+					},
+					"injectionScanner": {
+						"type": "string",
+						"enum": [
+							"gateway",
+							"workers-ai"
+						],
+						"description": "Where the prompt-injection check runs while a gateway is active."
 					}
 				},
 				"required": [
@@ -29192,7 +30058,8 @@
 					"fallbackToWorkersAi",
 					"workersAiExceptions",
 					"disabledRoles",
-					"embeddingsMode"
+					"embeddingsMode",
+					"injectionScanner"
 				]
 			},
 			"AiRoleProblem": {
@@ -29397,7 +30264,7 @@
 								},
 								"locked": {
 									"type": "boolean",
-									"description": "The prompt-injection scanner: never changeable."
+									"description": "Shown, but not changeable. No role is locked today."
 								}
 							},
 							"required": [
@@ -29466,7 +30333,8 @@
 										"embeddings",
 										"ask_answer",
 										"daily_brief",
-										"compose_assist"
+										"compose_assist",
+										null
 									]
 								},
 								"text": {

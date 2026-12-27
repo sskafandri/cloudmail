@@ -117,6 +117,7 @@ The tools fall into these groups:
 | Rules, signatures, templates | `list_rules`, `create_rule`, `list_signatures`, `create_signature`, `list_templates`, `create_template`, `update_template`, `list_sequences` |
 | Suppressions and reporting | `check_suppressions`, `list_suppressions`, `get_analytics`, `get_usage`, `list_imports`, `get_daily_brief` |
 | Administration | `list_domains`, `get_domain_status`, `list_webhooks`, `test_webhook`, `get_webhook_engine`, `create_agent_inbox`, `list_agent_inboxes`, `delete_agent_inbox`, `list_products`, `list_label_prompts`, `set_label_prompt` |
+| Integrations | `list_adapters`, `install_adapter`, `list_connections`, `create_connection`, `test_connection`, `pair_connection`, `list_connection_tickets`, `retry_ticket`, `delete_connection` |
 
 There are two prompts: `triage_inbox`, which summarises the inbox, archives noise and leaves reply drafts without sending, and `catch_up_with_person`, which summarises the history with one address.
 
@@ -128,7 +129,7 @@ Each tool's description and input schema come from the server. The full referenc
 - **No permanent deletion.** `trash_email`, `delete_email` and `bulk_update` only move mail to Trash. No tool empties Trash.
 - **Sends can be held.** By default a send tool does not send. It returns `{"status": "pending_approval", "approval_id": "...", "approval_url": "..."}` and a person approves or rejects it in the app. `approval_url` is a full link to the deployment's app, or to the host the client connected to while the app's address is not known yet. It opens the held message inside its conversation. The agent should give the user that link and not retry. `list_pending_sends` and `get_pending_send` return the same link. There is no tool to approve or reject a send, and a connected app can never approve one. See [Agent sends and approval](/docs/guides/approvals).
 - **Sending without approval** needs the mailbox set to send automatically, and either a token with `mail:send:auto` or a connected app with "Send without approval" ticked in Connected apps. Recipients on the mailbox's skip-approval list also go straight out.
-- **Email content is untrusted.** `get_email`, `get_thread` and `get_pending_send` wrap sender-written text in untrusted-content markers. When the injection detector flags what was read, the session's sends are held for approval for 30 minutes, whatever the mode.
+- **Email content is untrusted.** `get_email`, `get_thread` and `get_pending_send` wrap sender-written text in untrusted-content markers. When an agent opens an email or a conversation, cloudmail also checks it for text that tries to steer AI. When the check flags it, or could not fully check it, the session's sends are held for approval for 30 minutes, in `auto` mode too. No check catches everything, so keep approval on.
 - **Webhook secrets stay out.** Creating a webhook is not an MCP tool, so a signing secret never lands in a model transcript. Create webhooks through the [API](/docs/guides/webhooks) or the app.
 - **Audited.** Every write and every send outcome is in the mailbox's access log, with the user and the token or connected app.
 

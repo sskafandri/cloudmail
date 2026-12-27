@@ -28,6 +28,35 @@ export type DeliveryStatusValue =
 	/** Accepted, then a remote server rejected it (DSN or provider verdict). */
 	| "bounced";
 
+/**
+ * The reason stored on a scheduled message that was found more than a day
+ * after its time and so was not sent (see `MISSED_SEND_MS` in the mailbox's
+ * send code). The same words reach the reading pane, the scheduled-send list
+ * (`last_error`) and the `message.delivery_failed` event (`data.detail.reason`).
+ */
+export const MISSED_SEND_ERROR =
+	"Not sent: more than a day had passed since its scheduled time when sending started again. It will not go out unless someone sends it.";
+
+/** Whether a stored delivery error is {@link MISSED_SEND_ERROR}. A prefix, so a shortened copy still matches. */
+export function isMissedSendError(error: string | null | undefined): boolean {
+	return typeof error === "string" && error.startsWith("Not sent: more than a day had passed since its scheduled time");
+}
+
+/**
+ * What a person is told about a send whose provider gave no clear answer.
+ * The same words in the app's notice, the API's error for Send now and the
+ * documentation.
+ */
+export const UNCONFIRMED_SEND_NOTICE = "We don't know if this message was sent. Check with the recipient before you send it again.";
+
+/** In the reason of an approval for several messages that ended at one the mail service refused. */
+export const STOPPED_BY_REFUSAL = "and the next one was refused:";
+
+/** Whether such an approval ended with a clear refusal, so that nothing about it is unknown. */
+export function stoppedByRefusal(reason: string | null | undefined): boolean {
+	return typeof reason === "string" && reason.replace(/^\d+ of \d+ sent, /, "\0").startsWith(`\0${STOPPED_BY_REFUSAL}`);
+}
+
 /** The two states that mean "this did not get there", which the UI flags. */
 export function isDeliveryProblem(status: string | null | undefined): status is "failed" | "bounced" {
 	return status === "failed" || status === "bounced";
@@ -42,6 +71,9 @@ const FRIENDLY: Record<string, string> = {
 	E_SENDER_NOT_VERIFIED: "This sending address isn't verified with Cloudflare Email Service yet.",
 	E_SENDER_DOMAIN_NOT_AVAILABLE:
 		"This domain isn't set up for sending in Cloudflare Email Service. Onboard it in the Cloudflare dashboard.",
+	E_SENDER_DOMAIN_NOT_CONFIGURED:
+		"This domain has no sending setup in Cloudflare Email Service. Add it under Email Sending in the Cloudflare dashboard.",
+	E_EMAIL_SENDING_NOT_READY: "Cloudflare is still setting up sending for this domain. Try again in a few minutes.",
 	E_RECIPIENT_NOT_ALLOWED:
 		"Cloudflare only sends to this account's own verified addresses on the Workers Free plan. Upgrade to Workers Paid, or send through Resend or Amazon SES in Settings → Domains → Sending.",
 	E_RECIPIENT_PLAN_RESTRICTED:
@@ -90,6 +122,7 @@ const FRIENDLY: Record<string, string> = {
 	// Resend (workers/lib/resend-transport.ts)
 	E_RESEND_UNCONFIRMED:
 		"Resend didn't confirm this message, so it may or may not have been sent. It won't be retried automatically; its status updates when Resend reports on it.",
+	E_RESEND_RATE_LIMITED: "Resend is limiting this account's sending rate. The message wasn't sent; try again shortly.",
 	E_RESEND_QUOTA_EXCEEDED: "The Resend account's sending quota is used up. The message wasn't sent.",
 	E_RESEND_INVALID_KEY: "Resend didn't accept the API key. Check it in Settings → Domains → Sending.",
 	E_RESEND_FORBIDDEN: "Resend refused the message. Check that the domain is verified in Resend.",
@@ -103,6 +136,67 @@ const TRANSIENT = new Set([
 	"E_DAILY_LIMIT_EXCEEDED",
 	"E_INTERNAL_SERVER_ERROR",
 ]);
+
+/**
+ * Refusals that the same message would get again: the message, an address or
+ * the sending setup has to change first, and a person has to do that. A queued
+ * message refused with one of these goes to Drafts at once with the reason,
+ * instead of waiting out its retries in Scheduled.
+ *
+ * Only codes that say so are listed. Limits, quotas, throttling and a setup
+ * still in progress are not here: time alone can fix them. Nor is anything
+ * unknown.
+ */
+const PERMANENT = new Set([
+	// The message.
+	"E_VALIDATION_ERROR",
+	"E_FIELD_MISSING",
+	"E_TOO_MANY_RECIPIENTS",
+	"E_TOO_MANY_ATTACHMENTS",
+	"E_TOO_MANY_PARTS",
+	"E_CONTENT_TOO_LARGE",
+	"E_HEADER_NOT_ALLOWED",
+	"E_HEADER_USE_API_FIELD",
+	"E_HEADER_VALUE_INVALID",
+	"E_HEADER_VALUE_TOO_LONG",
+	"E_HEADER_NAME_INVALID",
+	"E_HEADERS_TOO_LARGE",
+	"E_HEADERS_TOO_MANY",
+	"E_ATTACHMENT_BLOCKED",
+	"E_ATTACHMENT_INVALID",
+	"E_SES_TOO_LARGE",
+	"E_SES_BAD_REQUEST",
+	"E_SES_MESSAGE_REJECTED",
+	"E_RESEND_INVALID_ATTACHMENT",
+	// Any other 4xx from SES or Resend. Timeouts, throttling and quotas have their own codes.
+	"E_SES_REJECTED",
+	"E_RESEND_REJECTED",
+	// An address.
+	"E_RECIPIENT_NOT_ALLOWED",
+	"E_RECIPIENT_PLAN_RESTRICTED",
+	"E_RECIPIENT_SUPPRESSED",
+	// The sending setup.
+	"E_SENDER_NOT_VERIFIED",
+	"E_SENDER_DOMAIN_NOT_AVAILABLE",
+	"E_SENDER_DOMAIN_NOT_CONFIGURED",
+	"E_ACCOUNT_SUSPENDED",
+	"E_PROVIDER_NOT_CONFIGURED",
+	"E_PROVIDER_NOT_IMPLEMENTED",
+	"E_SES_MAIL_FROM_NOT_VERIFIED",
+	"E_SES_ACCOUNT_SUSPENDED",
+	"E_SES_SENDING_PAUSED",
+	"E_SES_NOT_FOUND",
+	"E_SES_ACCESS_DENIED",
+	"E_SES_INVALID_CREDENTIALS",
+	"E_SES_REGION_NOT_ENABLED",
+	"E_RESEND_INVALID_KEY",
+	"E_RESEND_FORBIDDEN",
+]);
+
+/** Whether the same message would be refused again until a person changes something. */
+export function isPermanentSendError(code: string | null | undefined): boolean {
+	return !!code && PERMANENT.has(code);
+}
 
 /** The `E_*` code on a thrown send error, if it carries one. */
 export function sendErrorCode(error: unknown): string | null {

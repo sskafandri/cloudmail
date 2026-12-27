@@ -22,7 +22,11 @@ import { useUIStore } from "~/hooks/useUIStore";
 import { useSendWithUndo } from "~/hooks/useSendWithUndo";
 import { MENU_REQUEST_EVENT, type MenuRequest } from "~/hooks/useKeyboardShortcuts";
 import { announce, errorMessage, showToast } from "~/lib/toast";
+import { draftSent, endSending, newestDraft, startSending } from "~/lib/draft-rows";
+import { assertStillDraft, draftReadError, useEditDraft } from "~/hooks/useEditDraft";
 import { CONFIRM_DELETE_FOREVER, confirmAction } from "~/lib/confirm";
+import UnconfirmedSendsNotice from "~/components/mail/UnconfirmedSendsNotice";
+import { deliveryNotice } from "~/lib/delivery-notice";
 import {
 	loadAttachmentsForSend,
 	loadQuoteInlineParts,
@@ -156,6 +160,7 @@ export default function MessageView({
 	const sendWithUndo = useSendWithUndo();
 
 	const { closePanel, startCompose } = useUIStore();
+	const editDraft = useEditDraft(mailboxId);
 	// The list's rows, in order, for the reader's previous/next arrows. The
 	// same list `j` and `k` walk, so the arrows and the keys always agree.
 	const navigableRows = useUIStore((state) => state.navigableRows);
@@ -407,11 +412,13 @@ export default function MessageView({
 	 */
 	const unsubscribeHref = useMemo(() => {
 		for (const message of messages) {
+			// On our own bulk mail the link is the recipient's, not the reader's.
+			if (isOutboundFrom(message.sender, mailboxId)) continue;
 			const parsed = parseUnsubscribe(message.raw_headers);
 			if (parsed) return parsed.url ?? parsed.mailto;
 		}
 		return undefined;
-	}, [messages]);
+	}, [messages, mailboxId]);
 
 	/**
 	 * Whether this conversation is muted.
@@ -494,6 +501,10 @@ export default function MessageView({
 	// `delivered` are progress, shown by the delivery timeline instead.
 	const deliveryStatus = isDeliveryProblem(email.delivery_status)
 		? email.delivery_status
+		: null;
+	// What the banner says, and whether it offers to reopen the draft.
+	const deliveryBanner = deliveryStatus
+		? deliveryNotice({ status: deliveryStatus, isDraft: draftIds.has(email.id), error: email.delivery_error })
 		: null;
 
 	/**
@@ -874,20 +885,19 @@ export default function MessageView({
 		setTimeout(() => frame.remove(), 1000);
 	};
 
-	const handleEditDraft = (draft: Email) => {
-		if (draft.in_reply_to) {
-			startCompose({
-				mode: "reply",
-				// Matched on row id or Message-ID: a draft that came back from Undo Send
-				// names its parent by Message-ID, and matching only on id opened a reply
-				// composer with no original attached — which then failed to send.
-				originalEmail: findThreadParent(messages, draft.in_reply_to),
-				draftEmail: draft,
-			});
-		} else {
-			startCompose({ mode: "new", draftEmail: draft });
-		}
-	};
+	const handleEditDraft = (copy: Email) =>
+		editDraft(copy.id, (draft) =>
+			draft.in_reply_to
+				? {
+						mode: "reply",
+						// Matched on row id or Message-ID: a draft that came back from Undo Send
+						// names its parent by Message-ID, and matching only on id opened a reply
+						// composer with no original attached — which then failed to send.
+						originalEmail: findThreadParent(messages, draft.in_reply_to),
+						draftEmail: draft,
+					}
+				: { mode: "new", draftEmail: draft },
+		);
 
 	/**
 	 * Discard a draft into Trash rather than destroying it.
@@ -956,21 +966,24 @@ export default function MessageView({
 
 	const handleSendDraft = async (draft: Email) => {
 		if (!currentMailbox) return;
+		const attempt = {};
+		if (!startSending(draft.id, attempt)) {
+			showToast({ kind: "info", message: "This message is already being sent." });
+			return;
+		}
 		setIsSending(true);
 		try {
-			let target = draft;
-			// List rows are a projection: no body, and `attachments` is deliberately
-			// omitted in favour of the `has_attachment` flag. Anything short of the
-			// detail record has to be refetched, or the send goes out missing the
-			// very fields it is made of.
-			if (!target.recipient || !target.subject || !target.attachments) {
-				try {
-					const fresh = (await api.getEmail(mailboxId, target.id)) as Email;
-					if (fresh) target = fresh;
-				} catch {
-					// Fall through with what the list gave us; validation below catches
-					// a genuinely empty draft.
-				}
+			// Read again rather than sent as shown: a list row is a projection (no
+			// body, no attachments), and any copy here can be older than the last
+			// edits, or of a draft that has gone out since.
+			let target: Email;
+			try {
+				target = assertStillDraft(
+					await newestDraft(draft.id, () => api.getEmail(mailboxId, draft.id) as Promise<Email>),
+				);
+			} catch (err) {
+				showToast({ kind: "error", message: draftReadError(err, "Could not send that draft.") });
+				return;
 			}
 
 			const recipients = splitEmailList(target.recipient);
@@ -1083,6 +1096,8 @@ export default function MessageView({
 				supersedesDraftId: target.id,
 			});
 
+			draftSent(target.id, attempt);
+
 			// Same staleness window, and it was always here: this close comes after
 			// several awaits. `folderId === DRAFT` alone would close whatever the user
 			// had selected in the meantime, and would also close the pane when the
@@ -1094,6 +1109,7 @@ export default function MessageView({
 				message: errorMessage(err, "Could not send that draft."),
 			});
 		} finally {
+			endSending(attempt);
 			setIsSending(false);
 		}
 	};
@@ -1303,7 +1319,16 @@ export default function MessageView({
 			  Polite rather than assertive because it is describing what is already on
 			  screen, not interrupting with something new.
 			*/}
-			{deliveryStatus && (
+			{/*
+			  A send with no clear answer from the provider: still `queued`, with
+			  the reason stored. The notice finds it among the mailbox's
+			  unconfirmed sends and offers "Send again" and "It was sent"; for a
+			  message that is not one of them it renders nothing.
+			*/}
+			{email.delivery_status === "queued" && email.delivery_error && (
+				<UnconfirmedSendsNotice mailboxId={mailboxId} count={1} emailId={email.id} />
+			)}
+			{deliveryStatus && deliveryBanner && (
 				<div
 					role="status"
 					aria-live="polite"
@@ -1316,17 +1341,9 @@ export default function MessageView({
 							aria-hidden
 						/>
 						<div className="min-w-0 flex-1">
-							<p className="text-[11px] font-semibold text-text-primary">
-								{deliveryStatus === "failed"
-									? "Couldn't be sent"
-									: "Delivery failed"}
-							</p>
+							<p className="text-[11px] font-semibold text-text-primary">{deliveryBanner.title}</p>
 							<p className="mt-1 text-[11px] font-light leading-snug text-text-secondary">
-								{deliveryStatus !== "failed"
-									? "The receiving server rejected this message."
-									: draftIds.has(email.id)
-										? "We tried several times and gave up. It's saved here as a draft."
-										: "The sending provider didn't accept this message, so it wasn't delivered."}
+								{deliveryBanner.body}
 							</p>
 							{/*
 							  The remote server's own words. Kept verbatim and unstyled
@@ -1335,26 +1352,24 @@ export default function MessageView({
 							  refused it, and a friendlier paraphrase would lose exactly
 							  the part that tells the user what to do next.
 							*/}
-							{email.delivery_error && (
+							{deliveryBanner.detail && (
 								<p className="mt-1 break-words text-[11px] font-light leading-snug text-text-tertiary">
-									{email.delivery_error}
+									{deliveryBanner.detail}
 								</p>
 							)}
 							{/*
-							  Retry only for `failed`, and only for a draft. A bounce was
-							  accepted and then refused downstream, so resending the same
-							  message to the same address just reproduces it; there is no
-							  draft to reopen either. Reopening the composer rather than
-							  firing a send straight off: the send failed for a reason, and
-							  the address is the most likely one.
+							  Only for a draft that was not sent (see ~/lib/delivery-notice).
+							  It reopens the composer rather than sending straight off: a
+							  failed send failed for a reason, and one that missed its time
+							  may no longer say what the sender means.
 							*/}
-							{deliveryStatus === "failed" && draftIds.has(email.id) && (
+							{deliveryBanner.action && (
 								<button
 									type="button"
 									onClick={() => handleEditDraft(email)}
 									className="mt-2 rounded-[6px] border border-border px-2 py-1 text-[11px] font-semibold text-text-primary hover:bg-bg-muted"
 								>
-									Retry
+									{deliveryBanner.action}
 								</button>
 							)}
 						</div>

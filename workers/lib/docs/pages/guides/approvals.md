@@ -21,7 +21,7 @@ Only a signed-in person can change the mode, in the app under Mailbox settings, 
 Two more rules apply in every mode except `draft_only`:
 
 - A mailbox has a **skip-approval list** of addresses and domains. A send where every recipient is on the list goes straight out, even in `approve` mode.
-- A send that follows a read the injection detector flagged is always held, whatever the mode. Its `reason` is `injection_suspected`.
+- When an agent opens an email or a conversation, cloudmail checks it for text that tries to steer AI. A send that follows a read that was flagged, or could not be fully checked, is held for approval, in `auto` mode too. Its `reason` is `injection_suspected`. No check catches everything, so keep approval on.
 
 ## Check what will happen
 
@@ -121,7 +121,7 @@ curl "{{BASE_URL}}/api/v1/mailboxes/support@example.com/approvals/apr_0123456789
 | `sent` | Approved and accepted by the mail provider. `sent_messages` lists the Sent copy and the provider's id. |
 | `rejected` | A person rejected it. `note` may say why. Nothing was sent. |
 | `failed` | The provider refused it before accepting. It was not sent and can be retried. |
-| `sent_unconfirmed` | A timeout or an ambiguous error. It may have been delivered, so it is final and is never sent again. |
+| `sent_unconfirmed` | A timeout or an ambiguous error. It may have been delivered, so it is final and is never sent again by itself. A single message also waits in its mailbox for a person to decide; bulk and calendar mail does not. |
 
 Other read calls, all with the `mail:read` scope:
 
@@ -147,6 +147,8 @@ curl -X POST "{{BASE_URL}}/api/v1/mailboxes/support@example.com/approvals/apr_01
 
 The body takes any of `to`, `cc`, `subject` and `html`. Unknown fields are refused. The response is the updated approval, with `revision` one higher and `revised_by: "requester"`.
 
+A new text passes the same check as a fresh send, which removes an assistant's own notes. If the check gives no answer within 10 seconds, the text is stored as you sent it and `edit_unchecked` is `true`. The person who decides sees that, and an API token can't approve the message. Send the text again later to have it checked.
+
 | Status | Meaning |
 | --- | --- |
 | `403` | Another credential asked for this send. Only the requester can revise it. |
@@ -158,6 +160,7 @@ The body takes any of `to`, `cc`, `subject` and `html`. Unknown fields are refus
 Approving and rejecting are for people. From the API, they need a token with the `approvals:manage` scope. That scope is never in a preset, and it has limits:
 
 - A token cannot decide a send that it asked for, that a token it was created from asked for, or that a token it created asked for. That answers `403` with `code: self_approval`.
+- A token cannot approve a message whose last text could not be checked (`edit_unchecked: true`). That answers `403` with `code: person_required`.
 - A connected app can never decide. That answers `403` with `code: person_required`.
 - A token without the scope gets `403` with `code: insufficient_scope`.
 
@@ -183,6 +186,6 @@ The response is `{"approval": {...}, "result": {...}}`. If the send was revised 
 | --- | --- |
 | `409` | Already decided, or revised since the revision you named. |
 | `410` | The hold expired. |
-| `502` | Approved, but the provider refused the message. The approval is now `failed`. |
+| `502` | Approved, but the provider refused the message. The approval is now `failed`. With `code: send_unconfirmed`, the provider gave no clear answer: the approval is `sent_unconfirmed`, the message may have been sent, so don't send it again. |
 
 Every hold, send, refusal, approval and rejection is written to the mailbox's access log, with the user and the token that acted.

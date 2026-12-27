@@ -13,6 +13,7 @@
  * stored blob before returning it — `parseStoredMailboxSettings` fills in
  * defaults — so no component has to decide what an absent `autoDraft` means.
  */
+import type { MailboxLook } from "shared/mailbox-look";
 import type {
 	MailboxSettings,
 	SignatureSettings,
@@ -29,6 +30,8 @@ export interface Mailbox {
 	name: string;
 	/** Domain this mailbox belongs to */
 	domain?: string;
+	/** Picture and internal name, on the mailbox list. Null when nobody chose one. */
+	look?: MailboxLook | null;
 	settings?: MailboxSettings;
 }
 
@@ -159,8 +162,8 @@ export interface Attachment {
 	content_id?: string;
 	disposition?: string;
 	/**
-	 * Where the bytes are, when not under `emails/:id/attachments/:id`: a held
-	 * message's parts live under its approval. `cid:` images resolve to this.
+	 * Where the message frame loads an inline image from: a signed path, since
+	 * the frame sends no session cookie. `cid:` images resolve to this.
 	 */
 	url?: string;
 	/**
@@ -338,7 +341,8 @@ export interface Signature {
 export interface ScheduledSend {
 	email_id: string;
 	send_at: string;
-	status: "pending" | "sent" | "failed";
+	/** `unconfirmed`: the provider gave no clear answer; a person decides (see UnconfirmedSendsNotice). */
+	status: "pending" | "sending" | "sent" | "failed" | "unconfirmed";
 	attempts: number;
 	last_error: string | null;
 	subject: string | null;

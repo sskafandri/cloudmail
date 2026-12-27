@@ -121,7 +121,7 @@ const credentialBase = {
 	id: b64url.min(1),
 	rawId: b64url.min(1),
 	type: z.literal("public-key"),
-	clientExtensionResults: z.record(z.unknown()).default({}),
+	clientExtensionResults: z.record(z.string(), z.unknown()).default({}),
 	authenticatorAttachment: z.enum(["platform", "cross-platform"]).optional(),
 };
 
@@ -607,12 +607,11 @@ export function createPasskeyRoutes(deps: AuthDeps) {
 	 */
 	routes.post("/login/verify", async (c) => {
 		const ip = clientIp(c);
+		if (!(await authLimitAll(c.env, [`passkey-login:ip:${ip}`]))) return rateLimited(c);
 		const body = await parseBody(c, schemas.loginVerify);
 		if (!body.ok) return body.res;
 		const response = body.data.response as unknown as AuthenticationResponseJSON;
-		if (!(await authLimitAll(c.env, [`passkey-login:ip:${ip}`, `passkey-login:cred:${response.id.slice(0, 128)}`]))) {
-			return rateLimited(c);
-		}
+		if (!(await authLimitAll(c.env, [`passkey-login:cred:${response.id.slice(0, 128)}`]))) return rateLimited(c);
 		const s = store(c);
 		const t = now();
 		const result = await verifyAssertion(c, s, verifier, response, null, t);

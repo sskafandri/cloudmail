@@ -59,6 +59,7 @@ const REPLY_RECEIVED: WebhookEventType = "message.reply_received";
 const LEDGER_TYPES: readonly WebhookEventType[] = [
 	"message.sent",
 	"message.delivery_failed",
+	"message.delivery_unconfirmed",
 	"message.bounced",
 	"message.opened",
 	"message.clicked",
@@ -90,6 +91,17 @@ export function hooksWantLedger(gate: AutomationGate): boolean {
 /** Anything wants inbound events: a webhook endpoint or the stream. */
 export function wantsInbound(gate: AutomationGate, now: number): boolean {
 	return hooksWantInbound(gate) || streamOn(gate, now);
+}
+
+/**
+ * From when on inbound events have somebody waiting for them: 0 for always (or
+ * no gate yet, which means the same), null when nothing listens. Older events
+ * predate the listener and are never sent to it.
+ */
+export function inboundWantedSince(gate: AutomationGate | null, now: number): number | null {
+	if (!gate) return 0;
+	if (!wantsInbound(gate, now)) return null;
+	return gate.inboundSince > 0 ? gate.inboundSince - GATE_SINCE_GRACE_MS : 0;
 }
 
 function finite(value: unknown): number | null {

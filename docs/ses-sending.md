@@ -80,7 +80,7 @@ Create an access key for the user (long-term `AKIA…` keys only), and enter the
 ### Behaviour
 
 - **Requests and idempotency:** plain `POST https://api.resend.com/emails`, no SDK. Every request carries `Idempotency-Key: cm-<message id>-<sha256(body)[0..16]>`, so cloudmail's own retries can't send twice within Resend's 24-hour window.
-- **Retries:** rate limiting (429), `concurrent_idempotent_requests` (409), 5xx and network errors are retried at most twice. A send still failing after that is "may have been sent" (`E_RESEND_UNCONFIRMED`). Quota errors and other 4xx are definite failures (`E_RESEND_*`).
+- **Retries:** rate limiting (429), `concurrent_idempotent_requests` (409), 5xx and network errors are retried at most twice. A send still failing after that is "may have been sent" (`E_RESEND_UNCONFIRMED`). When every try was only rate limited it was not sent (`E_RESEND_RATE_LIMITED`). Quota errors and other 4xx are definite failures (`E_RESEND_*`), unless an earlier try of the same send got no clear answer.
 - **Webhook verification:** Svix signatures are checked by hand. The signed content is `id.timestamp.body` with HMAC-SHA256, any `v1` signature in the list may match, the timestamp tolerance is 5 minutes, and the comparison is constant time. Each `svix-id` is processed once.
 - **Message-ID:** Resend's send response has only an id. The `email.sent` webhook supplies the RFC Message-ID, which cloudmail then stores for threading. Without the webhook, replies fall back to subject threading.
 - **Suppressions:** Resend's bounce, complaint and suppression payloads don't say which recipient they are about, and list only To. They are recorded once for the message, and a suppression is added only when the stored message had exactly one recipient across To, Cc and Bcc.
@@ -106,7 +106,7 @@ Events are idempotent per provider event id and safe to receive out of order: th
 
 - `/hooks/ses/<id>` and `/hooks/resend/<id>` are public (AWS and Resend have no session). The 128-bit id only selects the domain. The signature is the credential.
 - **SNS:** the `TopicArn` must equal the stored ARN. The certificate URL must be `https://sns.<topic region>.amazonaws.com/SimpleNotificationService-<hex>.pem`, with no port, credentials or query. The certificate must be within its validity dates. The signature is verified over the exact string to sign, with RSA-SHA1 for v1 and RSA-SHA256 for v2. Certificates are cached per isolate by URL.
-- Bodies over 256 KB are refused, and requests are rate-limited per IP with `API_RATE_LIMITER`.
+- Bodies over 1 MB are refused (an SNS message of up to 256 KB arrives inside a JSON envelope that can double its size), and requests are rate-limited per IP with `API_RATE_LIMITER`.
 - If storing an event fails, the webhook answers 500 so the provider retries.
 
 ## Not yet checked against a live account
