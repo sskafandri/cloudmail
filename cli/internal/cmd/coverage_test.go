@@ -278,6 +278,8 @@ var operationCommands = map[string]string{
 	"retryConnectionDelivery":  "connection retry",
 	"adoptConnection":          "connection adopt",
 	"pairConnection":           "connection pair",
+	"listConnectionTickets":    "connection tickets",
+	"retryConnectionTicket":    "connection retry-ticket",
 
 	// Forward addresses
 	"listForwardAddresses": "forward-address list",
@@ -389,6 +391,13 @@ var operationExclusions = map[string]string{
 	"createPushSubscription":     "needs a browser PushSubscription (endpoint and keys) that only a service worker can create",
 	"getPushVapidKey":            "only used by a browser subscribing to Web Push",
 	"getSenderPicture":           "a sender's logo or photo for the web inbox; a terminal has nowhere to show it",
+	"updateMailboxLook":          "a picture and name for telling mailboxes apart in the web app; use `cloudmail api PUT`",
+	"putMailboxLookImage":        "a picture for the web app; use `cloudmail api PUT`",
+	"getMailboxLookImage":        "a picture for the web app; a terminal has nowhere to show it",
+	"updateDomainLook":           "an icon and colour for telling sites apart in the web app; use `cloudmail api PUT`",
+	"putDomainLookImage":         "a picture for the web app; use `cloudmail api PUT`",
+	"fetchDomainFavicon":         "a picture for the web app; use `cloudmail api POST`",
+	"getDomainLookImage":         "a picture for the web app; a terminal has nowhere to show it",
 	"composeAssist":              "an editor aid for the web composer; from a terminal, `cloudmail api POST` or an agent writing its own text covers it",
 	"activateLicence":            "the server requires a signed-in browser session (session_required)",
 	"deactivateLicence":          "the server requires a signed-in browser session (session_required)",
@@ -405,6 +414,8 @@ var operationExclusions = map[string]string{
 	"deleteFollowup":             "REST alias of cancelFollowup, which `followup cancel` calls",
 	"replaceWebhookFields":       "PUT alias of updateWebhook (PATCH), which `webhook update` calls",
 	"rsvpInvitation":             "the server requires a signed-in browser session (person_required)",
+	"sendUnconfirmedAgain":       "the server requires a signed-in browser session (person_required)",
+	"markUnconfirmedSent":        "the server requires a signed-in browser session (person_required)",
 	"getInvitationAnswer":        "the web invitation card's own state; `calendar get` shows the attendee statuses",
 	"suggestRecipients":          "address-field suggestions for the web composer; `contact list` and `contact directory` search the same data",
 }

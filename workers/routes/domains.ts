@@ -12,10 +12,11 @@
  * `provision` answers 412.
  */
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Env } from "../types";
 import { recordAuditDeferred, auditActorRole } from "../lib/audit";
+import { canDo, visibleMailboxes } from "../lib/authz";
 import { cloudflareClient, resolveCloudflareToken, resolveWorkerScriptName } from "../lib/cf-connection";
 import { auditDomain, expectedRecords, manualSteps } from "../lib/dns-audit";
 import { provisionDomain } from "../lib/domain-provision";
@@ -29,6 +30,18 @@ import type {
 } from "../lib/domain-store";
 import { MAX_ALIASES_PER_MAILBOX, withoutRealMailboxes } from "../lib/domain-store";
 import { listMailboxes } from "../lib/email-helpers";
+import { isPrivateHost } from "../lib/products";
+import {
+	allDomainLooks,
+	deleteReplaced,
+	domainLookKey,
+	lookImageKey,
+	lookRpc,
+	publicDomainLook,
+} from "../lib/mailbox-looks";
+import type { StoredLook } from "../lib/mailbox-look-store";
+import { extractIcons, googleFaviconUrl, isGenericGlobe, sniffFavicon } from "../../shared/favicon";
+import { LOOK_IMAGE_MAX_BYTES, MAILBOX_ICONS } from "../../shared/mailbox-look";
 import { requireAdminScope, type MailboxContext } from "../lib/mailbox";
 import { authSecret } from "../auth/config";
 import type { AuthStoreApi } from "../auth/types";
@@ -202,11 +215,12 @@ export function isValidHostname(raw: string): boolean {
 	return HOSTNAME_RE.test(normalizeDomain(raw));
 }
 
-function publicDomain(d: DomainRecord, envHosts: Set<string>, mailboxCounts: Map<string, number>) {
+function publicDomain(d: DomainRecord, envHosts: Set<string>, mailboxCounts: Map<string, number>, look?: StoredLook) {
 	return {
 		id: d.id,
 		hostname: d.hostname,
 		displayName: d.displayName,
+		look: publicDomainLook(d.hostname, look),
 		zoneId: d.zoneId,
 		status: d.status,
 		routingStatus: d.routingStatus,
@@ -280,7 +294,8 @@ async function resolve(env: Env, id: string): Promise<DomainDetailRecord | null>
 
 async function shape(env: Env, d: DomainRecord) {
 	const envHosts = new Set(getEnvZones(env).map((z) => z.domain));
-	return publicDomain(d, envHosts, await mailboxCountsByDomain(env.BUCKET));
+	const look = (await allDomainLooks(env))[domainLookKey(d.hostname)];
+	return publicDomain(d, envHosts, await mailboxCountsByDomain(env.BUCKET), look);
 }
 
 /** A catch-all must be an existing mailbox on the same domain. */
@@ -306,9 +321,9 @@ domainsRoutes.get("/", async (c) => {
 	await loadStoredDomains(c.env);
 	const rows = await domainRpc(c.env).listDomains();
 	const envHosts = new Set(getEnvZones(c.env).map((z) => z.domain));
-	const counts = await mailboxCountsByDomain(c.env.BUCKET);
+	const [counts, looks] = await Promise.all([mailboxCountsByDomain(c.env.BUCKET), allDomainLooks(c.env)]);
 	return c.json({
-		domains: rows.map((d) => publicDomain(d, envHosts, counts)),
+		domains: rows.map((d) => publicDomain(d, envHosts, counts, looks[domainLookKey(d.hostname)])),
 		cloudflare: await cloudflareInfo(c.env),
 	});
 });
@@ -324,6 +339,247 @@ domainsRoutes.get("/:id", async (c) => {
 		provision: d.lastProvision,
 		cloudflare: await cloudflareInfo(c.env),
 	});
+});
+
+// ── the domain's own picture ─────────────────────────────────────────────────
+//
+//   PUT /api/v1/domains/:id/look         icon and colour (admin)
+//   PUT /api/v1/domains/:id/look/image   upload a logo (admin)
+//   GET /api/v1/domains/:id/look/image   the picture (any signed-in caller)
+//   POST /api/v1/domains/:id/look/favicon  fetch the site's favicon (admin)
+//
+// The picture and colour fill in where the domain's product sets no logo or
+// accent. Stored like a mailbox's look, under `domain:<hostname>`; see
+// `workers/lib/mailbox-looks.ts`.
+
+const DomainLookBody = z
+	.object({
+		kind: z.enum(["auto", "icon"]),
+		icon: z.enum(MAILBOX_ICONS).nullable(),
+		color: z.string().max(7).nullable(),
+	})
+	.partial()
+	.strict();
+
+const DomainImageBody = z
+	.object({ content: z.string().min(1).max(Math.ceil(LOOK_IMAGE_MAX_BYTES / 3) * 4) })
+	.strict();
+
+const lookUnavailable = { error: "Pictures need the AUTH_STORE binding." };
+
+domainsRoutes.put("/:id/look", requireDomainAdmin, async (c) => {
+	const d = await resolve(c.env, c.req.param("id"));
+	if (!d) return c.json({ error: "Domain not found" }, 404);
+	const body = DomainLookBody.parse(await c.req.json().catch(() => null));
+	const rpc = lookRpc(c.env);
+	if (!rpc) return c.json(lookUnavailable, 503);
+	const result = await rpc.updateLook(domainLookKey(d.hostname), body, Date.now());
+	if (!result.ok) return c.json({ error: result.error }, 400);
+	c.executionCtx.waitUntil(deleteReplaced(c.env, domainLookKey(d.hostname), result.replaced));
+	await audit(c, d.hostname, "look");
+	return c.json({ look: publicDomainLook(d.hostname, result.look) });
+});
+
+/** Store bytes as a domain's picture, from an upload or the favicon fetch. */
+async function putDomainLookImage(c: Context<MailboxContext>, hostname: string, bytes: Uint8Array, mimeType: string) {
+	const rpc = lookRpc(c.env)!;
+	const key = domainLookKey(hostname);
+	const version = crypto.randomUUID();
+	// The bytes first: a look must never name a picture that isn't there.
+	await c.env.BUCKET.put(lookImageKey(key, version), bytes, { httpMetadata: { contentType: mimeType } });
+	let saved: Awaited<ReturnType<typeof rpc.setLookImage>>;
+	try {
+		saved = await rpc.setLookImage(key, { type: mimeType, version }, Date.now());
+	} catch (e) {
+		// The write may have landed although the answer was lost: delete the
+		// bytes only when the look is known not to use them.
+		const now = await rpc.getLook(key).catch(() => null);
+		if (now && now.image?.version !== version) await deleteReplaced(c.env, key, version);
+		throw e;
+	}
+	c.executionCtx.waitUntil(deleteReplaced(c.env, key, saved.replaced));
+	return saved.look;
+}
+
+domainsRoutes.put("/:id/look/image", requireDomainAdmin, async (c) => {
+	const d = await resolve(c.env, c.req.param("id"));
+	if (!d) return c.json({ error: "Domain not found" }, 404);
+	const body = DomainImageBody.parse(await c.req.json().catch(() => null));
+	if (!lookRpc(c.env)) return c.json(lookUnavailable, 503);
+	let bytes: Uint8Array;
+	try {
+		bytes = Uint8Array.from(atob(body.content), (ch) => ch.charCodeAt(0));
+	} catch {
+		return c.json({ error: "The picture is not valid base64." }, 400);
+	}
+	if (bytes.byteLength > LOOK_IMAGE_MAX_BYTES) return c.json({ error: "The picture is over 256 KB." }, 400);
+	const type = sniffFavicon(bytes);
+	if (!type) return c.json({ error: "Use a PNG, JPEG, WebP or GIF picture." }, 400);
+	const look = await putDomainLookImage(c, d.hostname, bytes, type);
+	await audit(c, d.hostname, "look-image");
+	return c.json({ look: publicDomainLook(d.hostname, look) });
+});
+
+/**
+ * The domain's picture, for anyone who can read one of its mailboxes. The look
+ * rides on the mailbox list, so a member sees the URL; refusing them the bytes
+ * would draw a letter over the picture the admin chose. Mounted separately
+ * from `domainsRoutes`, whose every route needs `domains:manage`.
+ */
+export const domainLookRoutes = new Hono<MailboxContext>();
+
+domainLookRoutes.get("/:id/look/image", async (c) => {
+	const d = await resolve(c.env, c.req.param("id"));
+	if (!d) return c.json({ error: "Domain not found" }, 404);
+	const principal = c.var.principal;
+	const mailboxes = (await listMailboxes(c.env.BUCKET)).map((m) => m.email);
+	const readable = visibleMailboxes(principal, mailboxes, (a) => a).some(
+		(a) => domainOfAddress(a) === d.hostname && canDo(principal, a, "read"),
+	);
+	if (!readable) return c.json({ error: "Domain not found" }, 404);
+	const { image } = (await lookRpc(c.env)?.getLook(domainLookKey(d.hostname))) ?? { image: null };
+	if (!image) return c.json({ error: "No picture" }, 404);
+	// Kept by the browser but asked for each time: someone who lost access does
+	// not go on seeing it, and a replaced picture is gone on the next render.
+	const headers = { ETag: `"${image.version}"`, "Cache-Control": "private, no-cache" };
+	if (c.req.header("If-None-Match")?.includes(image.version)) return new Response(null, { status: 304, headers });
+	const object = await c.env.BUCKET.get(lookImageKey(domainLookKey(d.hostname), image.version));
+	if (!object) return c.json({ error: "No picture" }, 404);
+	return new Response(object.body, {
+		headers: { ...headers, "Content-Type": image.type, "X-Content-Type-Options": "nosniff" },
+	});
+});
+
+/** 256 KB is plenty for an icon and keeps a hostile answer from costing much. */
+const MAX_FAVICON_BYTES = 256 * 1024;
+
+/**
+ * One bounded fetch. Redirects are followed only to a host `allowHost`
+ * accepts (the caller pins each source to its own hosts — Google's service
+ * answers with a redirect to its image host, gstatic). Exported for tests.
+ */
+export async function fetchBytes(
+	url: string,
+	accept: string,
+	maxBytes: number,
+	fetcher: typeof fetch = fetch,
+	allowHost: (hostname: string) => boolean = () => false,
+	hops = 0,
+): Promise<{ bytes: Uint8Array; type: string } | { error: string }> {
+	const res = await fetcher(url, {
+		redirect: "manual",
+		headers: { Accept: accept, "User-Agent": "cloudmail-favicon/1.0" },
+		signal: AbortSignal.timeout(8_000),
+	});
+	if (res.status >= 300 && res.status < 400 && hops < 3) {
+		const location = res.headers.get("location");
+		if (location) {
+			try {
+				const next = new URL(location, url);
+				if ((next.protocol === "https:" || next.protocol === "http:") && allowHost(next.hostname.toLowerCase())) {
+					return fetchBytes(next.toString(), accept, maxBytes, fetcher, allowHost, hops + 1);
+				}
+			} catch {
+				// A Location that doesn't parse is as good as none.
+			}
+		}
+	}
+	if (!res.ok) return { error: `answered ${res.status}` };
+	const type = (res.headers.get("content-type") ?? "").toLowerCase();
+	const reader = res.body?.getReader();
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	if (reader) {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			size += value.byteLength;
+			if (size > maxBytes) {
+				await reader.cancel();
+				return { error: "too large" };
+			}
+			chunks.push(value);
+		}
+	}
+	const bytes = new Uint8Array(chunks.flatMap((c) => [...c]));
+	return { bytes, type };
+}
+
+/**
+ * Find a host's favicon bytes: the site's own HTML first, then Google.
+ *
+ * A site knows its own icon, so its HTML is the first source; the images it
+ * declares are fetched from its own host only, since a page could otherwise
+ * point this server at any URL. When the site doesn't answer or declares
+ * nothing usable (including the ICO files a Worker can't decode), Google's
+ * favicon service has a copy for most of the web, converted to PNG — but its
+ * generic globe for an unknown host is not kept. Exported for tests.
+ */
+export async function findFavicon(
+	hostname: string,
+	fetcher: typeof fetch = fetch,
+): Promise<{ bytes: Uint8Array; type: string } | null> {
+	// A private name is nobody's site: no homepage to read, and the fallback
+	// would tell an outside service the name exists.
+	if (isPrivateHost(hostname)) return null;
+	const ownHost = (h: string) => h === hostname;
+	const home = await fetchBytes(`https://${hostname}/`, "text/html", 256 * 1024, fetcher, ownHost).catch(
+		(e) => ({ error: (e as Error).message }) as const,
+	);
+	if (!("error" in home) && home.type.includes("text/html")) {
+		// A page can declare the same icon many times; the budget has to reach
+		// the fallback too, so the first few distinct candidates are enough.
+		const candidates = [...new Map(extractIcons(new TextDecoder().decode(home.bytes), `https://${hostname}/`).map((i) => [i.href, i])).values()].slice(0, 5);
+		for (const candidate of candidates) {
+			if (candidate.href.startsWith("data:")) {
+				const comma = candidate.href.indexOf(",");
+				const type = /^data:(image\/[a-z0-9.+-]+)/i.exec(candidate.href)?.[1]?.toLowerCase() ?? "";
+				if (!/^image\/(png|x-icon|vnd\.microsoft\.icon|jpeg|webp|gif)$/.test(type)) continue;
+				try {
+					const bytes = Uint8Array.from(atob(candidate.href.slice(comma + 1)), (ch) => ch.charCodeAt(0));
+					const sniffed = sniffFavicon(bytes);
+					if (sniffed) return { bytes, type: sniffed };
+				} catch {
+					// Not base64: the next candidate may still work.
+				}
+				continue;
+			}
+			let url: URL;
+			try {
+				url = new URL(candidate.href);
+			} catch {
+				continue;
+			}
+			// Never a host the page names: the fetch could then reach anything.
+			if (url.hostname.toLowerCase() !== hostname || isPrivateHost(url.hostname)) continue;
+			if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+			const got = await fetchBytes(url.toString(), "image/*", MAX_FAVICON_BYTES, fetcher, ownHost).catch(() => null);
+			if (!got || "error" in got) continue;
+			const type = sniffFavicon(got.bytes);
+			if (type) return { bytes: got.bytes, type };
+		}
+	}
+	// Google's service answers with a redirect to its image host (gstatic).
+	const googleHost = (h: string) => h === "www.google.com" || h.endsWith(".gstatic.com");
+	const got = await fetchBytes(googleFaviconUrl(hostname), "image/png", MAX_FAVICON_BYTES, fetcher, googleHost).catch(() => null);
+	if (!got || "error" in got) return null;
+	if (sniffFavicon(got.bytes) !== "image/png" || isGenericGlobe(got.bytes)) return null;
+	return { bytes: got.bytes, type: "image/png" };
+}
+
+/**
+ * Fetch the site's favicon and store it as the domain's picture.
+ */
+domainsRoutes.post("/:id/look/favicon", requireDomainAdmin, async (c) => {
+	const d = await resolve(c.env, c.req.param("id"));
+	if (!d) return c.json({ error: "Domain not found" }, 404);
+	if (!lookRpc(c.env)) return c.json(lookUnavailable, 503);
+	const picked = await findFavicon(d.hostname).catch(() => null);
+	if (!picked) return c.json({ error: `No favicon found for ${d.hostname}. Upload a logo instead.` }, 404);
+	if (picked.bytes.byteLength > LOOK_IMAGE_MAX_BYTES) return c.json({ error: "The favicon is over 256 KB." }, 400);
+	const look = await putDomainLookImage(c, d.hostname, picked.bytes, picked.type);
+	await audit(c, d.hostname, "look-favicon");
+	return c.json({ look: publicDomainLook(d.hostname, look) });
 });
 
 domainsRoutes.post("/", async (c) => {
@@ -386,6 +642,16 @@ domainsRoutes.delete("/:id", async (c) => {
 	}
 	await domainRpc(c.env).deleteDomain(d.id);
 	invalidateStoredDomains(c.env);
+	// Its picture and colour too: re-adding the hostname must not bring back
+	// the previous owner's choices. The look goes first, its picture after;
+	// a failure there leaves bytes, not a look that names nothing.
+	const key = domainLookKey(d.hostname);
+	const rpc = lookRpc(c.env);
+	if (rpc) {
+		const look = await rpc.getLook(key).catch(() => null);
+		await rpc.deleteLook(key);
+		if (look?.image) c.executionCtx.waitUntil(deleteReplaced(c.env, key, look.image.version));
+	}
 	await audit(c, d.hostname, "delete");
 	return c.json({ ok: true });
 });

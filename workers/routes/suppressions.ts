@@ -30,7 +30,7 @@ import {
 } from "../../shared/suppressions";
 import { Folders } from "../../shared/folders";
 import { sendEmail } from "../email-sender";
-import { describeSendError } from "../../shared/send-errors";
+import { describeFailedSend } from "../lib/provider-send";
 import { canAccessMailbox, canDo } from "../lib/authz";
 import { generateMessageId, recordDelivery } from "../lib/email-helpers";
 import { requireAdminScope, requireCapability, type MailboxContext } from "../lib/mailbox";
@@ -196,13 +196,13 @@ const TemplateSendBody = z.object({
 		.array(
 			z.object({
 				email: z.string().email(),
-				variables: z.record(z.string()).optional(),
+				variables: z.record(z.string(), z.string()).optional(),
 			}),
 		)
 		.min(1)
 		.max(50),
 	/** Merged under each recipient's own variables. */
-	variables: z.record(z.string()).optional(),
+	variables: z.record(z.string(), z.string()).optional(),
 	/** `false`: send these untracked, whatever the mailbox setting. */
 	track: z.boolean().optional(),
 });
@@ -409,8 +409,8 @@ suppressionRoutes.post("/api/v1/mailboxes/:mailboxId/template-sends", requireCap
 		} catch (e) {
 			// `sendEmail` validates limits and the header allowlist itself, so a
 			// validation failure lands here too, described the same way.
-			const detail = describeSendError(e);
-			await recordDelivery(stub, messageId, { thrown: e });
+			const detail = describeFailedSend(e);
+			await recordDelivery(stub, messageId, { thrown: e, ask: false });
 			if (isRecipientSuppressedError(e)) {
 				await handleHardBounce(c.env, {
 					address: recipient.email,

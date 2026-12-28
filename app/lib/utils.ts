@@ -58,16 +58,11 @@ export function getHeldAttachmentUrl(
   approvalId: string,
   messageIndex: number,
   attachmentIndex: number,
-  options: { inline?: boolean; sig?: string | null } = {},
-): string {
+  sig?: string,
+): string | null {
   if (DEMO && demoHooks.heldAttachmentUrl) return demoHooks.heldAttachmentUrl(mailboxId, approvalId, messageIndex, attachmentIndex);
-  // A frame image load sends no session cookie, so a signed part loads from
-  // the signed route instead (shared/held-attachment.ts).
-  if (options.sig) {
-    return heldImagePath({ mailbox: mailboxId, approvalId, messageIndex, attachmentIndex }, options.sig);
-  }
-  const base = `/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/approvals/${encodeURIComponent(approvalId)}/messages/${messageIndex}/attachments/${attachmentIndex}`;
-  return options.inline ? `${base}?disposition=inline` : base;
+  // The API download URL needs a session cookie that the message frame cannot send.
+  return sig ? heldImagePath({ mailbox: mailboxId, approvalId, messageIndex, attachmentIndex }, sig) : null;
 }
 
 /**
@@ -140,7 +135,7 @@ export function getFileTypeLabel(mimeType: string): string {
  * Encoded in chunks because `String.fromCharCode(...bytes)` on a multi-megabyte
  * attachment exceeds the argument limit and throws.
  */
-export async function fileToBase64(file: File): Promise<string> {
+export async function fileToBase64(file: Blob): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const CHUNK = 0x8000;
   let binary = "";

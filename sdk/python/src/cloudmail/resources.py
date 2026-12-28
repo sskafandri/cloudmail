@@ -734,7 +734,7 @@ class ConnectionsResource(_Base):
         return self._get("/api/v1/connections", **params)
 
     def create(self, *, adapter: str, name: str, mailboxes: Optional[Sequence[str]], secret: str, options: Optional[Mapping[str, Any]] = None) -> Json:
-        """createConnection: secret is the adapter's credential (Discord/Slack: webhook URL; Telegram: bot token; Teams: workflow URL; ntfy: topic URL)."""
+        """createConnection: secret is the adapter's credential (Discord/Slack: webhook URL; Telegram: bot token; Teams: workflow URL; ntfy: topic URL; GitHub Issues: access token, with options={"repo": "owner/name"})."""
         body: Dict[str, Any] = {"adapter": adapter, "name": name, "mailboxes": list(mailboxes) if mailboxes is not None else None, "secret": secret}
         if options:
             body["options"] = dict(options)
@@ -745,7 +745,7 @@ class ConnectionsResource(_Base):
         return self._get(f"/api/v1/connections/{_seg(connection_id)}")
 
     def update(self, connection_id: str, **fields: Any) -> Json:
-        """updateConnection: name, mailboxes (None for all), secret."""
+        """updateConnection: name, mailboxes (None for all), secret, options (GitHub Issues: {"repo": "owner/name"})."""
         return self._send("PATCH", f"/api/v1/connections/{_seg(connection_id)}", {k: v for k, v in fields.items()})
 
     def delete(self, connection_id: str) -> None:
@@ -753,7 +753,7 @@ class ConnectionsResource(_Base):
         self._send("DELETE", f"/api/v1/connections/{_seg(connection_id)}")
 
     def test(self, connection_id: str) -> Json:
-        """testConnection: send a sample notification now."""
+        """testConnection: send a sample notification now (a ticket connection: check the token and repository; no ticket is opened)."""
         return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/test", None)
 
     def deliveries(self, connection_id: str, *, limit: Optional[int] = None) -> Json:
@@ -763,6 +763,14 @@ class ConnectionsResource(_Base):
     def retry(self, connection_id: str, delivery_id: str) -> Json:
         """retryConnectionDelivery."""
         return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/deliveries/{_seg(delivery_id)}/retry", None)
+
+    def tickets(self, connection_id: str, *, limit: Optional[int] = None) -> Json:
+        """listConnectionTickets: a ticket connection's recent tickets, newest first."""
+        return self._get(f"/api/v1/connections/{_seg(connection_id)}/tickets", **({"limit": limit} if limit is not None else {}))
+
+    def retry_ticket(self, connection_id: str, ticket_id: str) -> Json:
+        """retryConnectionTicket: try a failed ticket again; it looks for the issue first, unless its last_error says to check the repository by hand."""
+        return self._send("POST", f"/api/v1/connections/{_seg(connection_id)}/tickets/{_seg(ticket_id)}/retry", None)
 
     def adopt(self, connection_id: str) -> Json:
         """adoptConnection."""
@@ -1090,6 +1098,25 @@ class DomainsResource(_Base):
         """testDomainSending: check the SES or Resend settings. `sendTest=True` also sends one
         message to the provider's test address."""
         return self._send("POST", f"/api/v1/domains/{_seg(domain_id)}/sending/test", _clean(fields))
+
+    def update_look(self, domain_id: str, **fields: Any) -> Json:
+        """updateDomainLook: the domain's own icon and colour, shown on its mailboxes in the app.
+        A product's logo or accent wins. Fields are sent as given: an explicit None clears
+        that field on the server, and a field left out is unchanged."""
+        return self._send("PUT", f"/api/v1/domains/{_seg(domain_id)}/look", fields)
+
+    def put_look_image(self, domain_id: str, *, content: str) -> Json:
+        """putDomainLookImage: `content` is a PNG, JPEG, WebP or GIF picture in base64, up to 256 KB."""
+        return self._send("PUT", f"/api/v1/domains/{_seg(domain_id)}/look/image", {"content": content})
+
+    def fetch_favicon(self, domain_id: str) -> Json:
+        """fetchDomainFavicon: fetch the site's favicon (its own HTML first, then Google's
+        favicon service) and use it as the domain's picture. 404 when none is found."""
+        return self._send("POST", f"/api/v1/domains/{_seg(domain_id)}/look/favicon")
+
+    def look_image(self, domain_id: str, *, dest: Optional[IO[bytes]] = None) -> Optional[bytes]:
+        """getDomainLookImage: the uploaded picture or favicon (or streamed into `dest`)."""
+        return self._download(f"/api/v1/domains/{_seg(domain_id)}/look/image", dest=dest)
 
 
 __all__: List[str] = [name for name in dir() if name.endswith("Resource")]

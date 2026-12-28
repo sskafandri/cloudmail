@@ -10,8 +10,22 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { showToast } from "~/lib/toast";
-import { shouldFlushDraftOnClose } from "~/lib/compose-flush";
+import { showToast, type ToastAction } from "~/lib/toast";
+import {
+	addComposer,
+	draftSaving,
+	draftSent,
+	draftVersion,
+	draftWritten,
+	endSending as endSendingDrafts,
+	isOpenElsewhere,
+	isSendingDraft,
+	inTurn,
+	startSending,
+} from "~/lib/draft-rows";
+import { SAVE_SETTLE_MS, saveSettled, shouldFlushDraftOnClose } from "~/lib/compose-flush";
+import { SendAttempts } from "~/lib/send-attempt";
+import { repeatedSendNotice } from "~/lib/send-now-outcome";
 import {
 	buildQuotedReplyBlock,
 	formatComposeDate,
@@ -31,7 +45,7 @@ import {
 // gets an undo window, which is why the direct send/reply/forward mutations are
 // no longer used here.
 import { useDeleteEmail, useSaveDraft } from "~/queries/emails";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import { useScheduleEmail } from "~/queries/scheduled-sends";
 import { useSendWithUndo } from "~/hooks/useSendWithUndo";
 import { useDefaultSignature } from "~/queries/signatures";
@@ -50,6 +64,7 @@ import {
 } from "~/lib/attachment-transfer";
 import { replyRecipients } from "shared/headers";
 import type { AttachmentFile } from "~/components/mail/AttachmentPicker";
+import type { Email } from "~/types";
 import { bodyAsHtml } from "shared/plain-text-html";
 import { trimTrailingEmptyParagraphs } from "~/lib/editor-html";
 import {
@@ -57,6 +72,126 @@ import {
 	followupRequestFor,
 	type FollowupChoice,
 } from "~/components/mail/FollowupMenu";
+
+type StagedFiles = ReturnType<typeof stageStoredAttachments>;
+
+/** The draft of one message in the composer. */
+interface ComposeDraft {
+	/**
+	 * The row it is stored in, once there is one. Saving can put it in a new row
+	 * (the old one was deleted meanwhile), so autosave has to follow it, or every
+	 * save would leave the previous copy behind.
+	 */
+	id: string | undefined;
+	/** The draft it was in before, when that one was being sent and later words needed one of their own. */
+	earlier: string | undefined;
+	/** Every row a save of it wrote. */
+	written: Set<string>;
+	/** The number of the stored copy it has loaded or written last; see `draftVersion`. */
+	version: number;
+	/** The dates of the stored copies this record has loaded or written, newest last. */
+	dates: string[];
+	/** Saves asked for and not answered yet. */
+	saving: number;
+	/**
+	 * What to save if sending it fails: the composer moved on, or closed, while
+	 * it was being sent. Saved at once it would only be a copy of a sent message.
+	 */
+	rescue: (() => Promise<unknown>) | null;
+	/** Where it belongs. Kept here because the composer may have moved on when it is saved. */
+	mailboxId: string | undefined;
+	inReplyTo: string | undefined;
+	threadId: string | undefined;
+	/** Send, Schedule or Discard was pressed: only the first of them counts. */
+	submitting: boolean;
+	/** The request to send it has left, so it may go out whatever comes back. */
+	requested: boolean;
+	/** An earlier try to send it got no answer, so it may have gone out. */
+	unanswered: boolean;
+	/** The pictures of its quote as that try sent them: with others it would be another message. */
+	inlineParts: { html: string; parts: Awaited<ReturnType<typeof loadQuoteInlineParts>> } | null;
+	/** It was sent or discarded: saves still waiting their turn have nothing left to keep. */
+	gone: boolean;
+	/** Its saves, one after another. Never rejects. */
+	saves: Promise<unknown>;
+	/** The last persisted fields, so an idle composer stays quiet. */
+	snapshot: string | null;
+	/**
+	 * The attachment set as last written. Autosave only ships attachments when
+	 * this changes: re-encoding and re-uploading unchanged files on every idle
+	 * save would move the same bytes repeatedly while the user typed.
+	 */
+	attachments: string;
+	/** How to fetch the files it was opened with, and the fetch under way or done. */
+	stored: { fetch: () => StagedFiles; under: StagedFiles | null } | null;
+	/** Its row has no files yet although the message does: it was made for words that had to move. */
+	needsFiles: boolean;
+	/**
+	 * Set once the content has left as a real message, or was discarded. The
+	 * fields still differ from the last saved snapshot at that point, so without
+	 * this latch autosave would fire on its way out and re-create the draft we
+	 * just deleted.
+	 */
+	dispatched: boolean;
+}
+
+const newComposeDraft = (
+	{ draftEmail, originalEmail }: ReturnType<typeof useUIStore.getState>["composeOptions"],
+	mailboxId: string | undefined,
+): ComposeDraft => ({
+	id: draftEmail?.id,
+	earlier: undefined,
+	version: draftEmail ? draftVersion(draftEmail.id) : 0,
+	dates: draftEmail?.date ? [draftEmail.date] : [],
+	saving: 0,
+	rescue: null,
+	mailboxId,
+	inReplyTo: originalEmail?.id || draftEmail?.in_reply_to || undefined,
+	threadId: originalEmail?.thread_id || draftEmail?.thread_id || undefined,
+	submitting: false,
+	requested: false,
+	unanswered: false,
+	inlineParts: null,
+	gone: false,
+	written: new Set(),
+	saves: Promise.resolve(),
+	snapshot: null,
+	attachments: "",
+	stored: null,
+	needsFiles: false,
+	dispatched: false,
+});
+
+/**
+ * Right before a save writes: the stored draft may have been opened again
+ * meanwhile, stored with other words, or be on its way out from the message
+ * view, and is removed with it then. The words of `own` become a draft of their
+ * own in those cases, so neither text replaces the other.
+ */
+function keepNewerWords(own: ComposeDraft): void {
+	const { id } = own;
+	if (!id || (!isOpenElsewhere(id, own) && draftVersion(id) <= own.version && !isSendingDraft(id, own))) return;
+	if (isSendingDraft(id, own)) own.earlier = id;
+	own.id = undefined;
+	own.needsFiles = true;
+}
+
+/** How long a save waits for files that are still being fetched. */
+const FILES_WAIT_MS = 20_000;
+
+/** The files `own` was opened with, all of them. Rejects when that takes too long or some can't be had; asked again, it fetches them again. */
+async function storedFiles(own: ComposeDraft): Promise<AttachmentFile[]> {
+	const { stored } = own;
+	if (!stored) return [];
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), FILES_WAIT_MS)));
+	stored.under ??= stored.fetch();
+	const done = await Promise.race([stored.under.catch(() => null), late]);
+	clearTimeout(timer);
+	if (done && done.failed.length === 0) return done.files;
+	stored.under = null;
+	throw new Error("The files of this draft could not be loaded.");
+}
 
 /**
  * Idle gap before an edited composer is written back as a draft.
@@ -326,6 +461,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const saveDraftMutation = useSaveDraft();
 	const deleteEmailMutation = useDeleteEmail();
 	const scheduleEmailMutation = useScheduleEmail();
+	const scheduleAttempts = useRef(new SendAttempts<Record<string, unknown> & { send_at: string; supersedes_draft_id?: string }>()).current;
 	const sendWithUndo = useSendWithUndo();
 
 	const { data: aliases = [] } = useMailboxAliases(mailboxId);
@@ -346,13 +482,12 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const fromEmail = useMemo(() => {
 		if (!currentMailbox) return "";
 		if (fromChoice && fromOptions.includes(fromChoice)) return fromChoice;
-		const source =
-			composeOptions.mode === "new"
-				? composeOptions.draftEmail
-					? // A reopened draft: keep the address it was written from, when
-						// that is still one of ours.
-						{ recipient: composeOptions.draftEmail.sender }
-					: null
+		// A reopened draft, a reply too: keep the address it was written from,
+		// when that is still one of ours.
+		const source = composeOptions.draftEmail
+			? { recipient: composeOptions.draftEmail.sender }
+			: composeOptions.mode === "new"
+				? null
 				: composeOptions.originalEmail;
 		return pickDefaultFrom(currentMailbox.email, aliases, source);
 	}, [currentMailbox, fromChoice, fromOptions, aliases, composeOptions]);
@@ -369,8 +504,6 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
 	const [error, setError] = useState<string | null>(null);
 	const [fieldErrors, setFieldErrors] = useState<RecipientFieldErrors>({});
-	const [isSavingDraft, setIsSavingDraft] = useState(false);
-	const [isSending, setIsSending] = useState(false);
 	/**
 	 * "Remind me if no reply". Starts from the mailbox default; `null` until the
 	 * user touches it, so a settings change made while the composer is open is
@@ -388,29 +521,83 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const isDraftEdit = !!composeOptions.draftEmail;
 
 	/**
-	 * The draft row this composer owns.
+	 * The draft of the message on screen; see `ComposeDraft`.
 	 *
-	 * Saving replaces the row server-side and hands back a new id, so autosave
-	 * has to follow it — otherwise every save would leave the previous copy
-	 * behind and Drafts would fill with near-identical rows.
+	 * State, set together with the fields, so the two always belong together:
+	 * the composer can move on to another message without closing (Compose, or
+	 * the assistant's Edit draft), and gets a new record then. Anything that
+	 * waits keeps the record it started with, so a save or a send still under
+	 * way can't touch the next message's draft.
 	 */
-	const draftIdRef = useRef<string | undefined>(composeOptions.draftEmail?.id);
-	/** Snapshot of the last persisted fields, so an idle composer stays quiet. */
-	const savedSnapshotRef = useRef<string | null>(null);
+	const [draft, setDraft] = useState<ComposeDraft>(() => newComposeDraft(composeOptions, mailboxId));
+	/** The record on screen now, for work that started earlier. */
+	const currentDraftRef = useRef(draft);
+	/** The message being sent. Another one on screen meanwhile is not held up by it. */
+	const [sendingDraft, setSendingDraft] = useState<ComposeDraft | null>(null);
+	const isSending = sendingDraft === draft;
+	/** The message Save was pressed for, likewise. */
+	const [savingDraft, setSavingDraft] = useState<ComposeDraft | null>(null);
+	const isSavingDraft = savingDraft === draft;
+	const mountedRef = useRef(true);
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+		};
+	}, []);
+	/** Whether `own` is still what the person has open. */
+	const onScreen = (own: ComposeDraft) => mountedRef.current && currentDraftRef.current === own;
+	/** Start sending what is on screen, unless it is being sent already. Returns null then. */
+	const beginSending = (): ComposeDraft | null => {
+		if (draft.submitting) return null;
+		if ((draft.earlier && isSendingDraft(draft.earlier, draft)) || (draft.id && !startSending(draft.id, draft))) {
+			setError("This message is already being sent.");
+			return null;
+		}
+		draft.submitting = true;
+		draft.requested = false;
+		setSendingDraft(draft);
+		return draft;
+	};
+	const endSending = (own: ComposeDraft) => {
+		own.submitting = false;
+		endSendingDrafts(own);
+		setSendingDraft((current) => (current === own ? null : current));
+	};
+	/** It was sent: close its window, and any other that has the same draft open. */
+	const closeSent = (own: ComposeDraft, row: string | undefined, onClose: () => void) => {
+		if (onScreen(own)) onClose();
+		if (row) draftSent(row, own);
+	};
+	useEffect(
+		() =>
+			addComposer({
+				draft: () => currentDraftRef.current,
+				// What was typed here and not saved yet is saved on closing.
+				sentElsewhere: () => useUIStore.getState().closeCompose(),
+				earlierSent: () => setError("An earlier version of this message was sent. What you wrote since is still here."),
+			}),
+		[],
+	);
 	/**
-	 * Signature of the attachment set as last written to the draft.
+	 * The page changed under an open composer: that closes it. What was typed is
+	 * saved as a draft. Left open it would come back later as it was first
+	 * opened, without those words, or show a message that has gone out since.
 	 *
-	 * Autosave only ships attachments when this changes. Re-encoding and
-	 * re-uploading unchanged files on every idle save would move the same bytes
-	 * repeatedly while the user typed.
+	 * Decided a moment later, because React's development mode takes every
+	 * component off the page once and puts it straight back.
 	 */
-	const savedAttachmentsRef = useRef<string>("");
-	/**
-	 * Set once the content has left as a real message. The fields still differ
-	 * from the last saved snapshot at that point, so without this latch autosave
-	 * would fire on its way out and re-create the draft we just deleted.
-	 */
-	const dispatchedRef = useRef(false);
+	useEffect(
+		() => () => {
+			const opened = lastInitializedOptionsRef.current;
+			queueMicrotask(() => {
+				if (!mountedRef.current && opened) useUIStore.getState().dropCompose(opened);
+			});
+		},
+		[],
+	);
+	/** Save what the outgoing message still holds; set below, on every render. */
+	const flushDraftRef = useRef<() => void>(() => {});
 
 	const formTitle = useMemo(() => {
 		if (isDraftEdit) return "Edit Draft";
@@ -453,7 +640,27 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 
 	useEffect(() => {
 		if (lastInitializedOptionsRef.current === composeOptions) return;
+		const movingOn = lastInitializedOptionsRef.current !== null;
 		lastInitializedOptionsRef.current = composeOptions;
+
+		// The draft that is open already, opened again. What is on screen is as new
+		// as the stored copy or newer, so it stays, unless the stored copy was
+		// changed somewhere else (another tab, the API) and nothing here would be lost.
+		const reopened = composeOptions.draftEmail;
+		if (movingOn && draft.id && draft.id === reopened?.id && !draft.gone) {
+			const changedElsewhere = !draft.saving && !!reopened.date && !draft.dates.includes(reopened.date);
+			const edited =
+				JSON.stringify([to, cc, bcc, subject, body, quote?.html ?? ""]) !== draft.snapshot ||
+				attachmentsSignature(attachments) !== draft.attachments;
+			if (!changedElsewhere) return;
+			if (edited) {
+				showToast({ kind: "info", message: "This draft was changed somewhere else too. You see the version from this window." });
+				return;
+			}
+		}
+		// The fields are still the outgoing message's here. Autosave waits for a
+		// pause in the typing, so without this the last words of it were lost.
+		if (movingOn) flushDraftRef.current();
 
 		const initialFields = buildInitialComposeFields(
 			composeOptions,
@@ -478,14 +685,14 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		// their own message id; neither used to reach the composer, so a draft came
 		// back without its files and a forward went out without the originals.
 		setAttachments([]);
-		savedAttachmentsRef.current = "";
 
 		// A fresh compose target owns a different draft row, and its opening
 		// content counts as already-persisted so autosave doesn't immediately
 		// write back the quoted reply nobody has edited yet.
-		draftIdRef.current = composeOptions.draftEmail?.id;
-		dispatchedRef.current = false;
-		savedSnapshotRef.current = JSON.stringify([
+		const own = newComposeDraft(composeOptions, mailboxId);
+		currentDraftRef.current = own;
+		setDraft(own);
+		own.snapshot = JSON.stringify([
 			initialFields.to,
 			initialFields.cc,
 			initialFields.bcc,
@@ -494,6 +701,8 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			initialFields.quote?.html ?? "",
 		]);
 		setLastSavedAt(null);
+		// The message before may still have been loading its files.
+		setIsLoadingAttachments(false);
 
 		const source = composeOptions.draftEmail ?? composeOptions.originalEmail;
 		const wantsAttachments =
@@ -503,11 +712,13 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 
 		// Guards against a slow fetch landing in a composer the user has since
 		// pointed at a different message.
-		const target = composeOptions;
 		setIsLoadingAttachments(true);
-		void stageStoredAttachments(mailboxId, source.id, source.attachments)
+		const fetchFiles = () => stageStoredAttachments(mailboxId, source.id, source.attachments);
+		const staged = fetchFiles();
+		own.stored = { fetch: fetchFiles, under: staged };
+		void staged
 			.then(({ files, failed }) => {
-				if (lastInitializedOptionsRef.current !== target) {
+				if (currentDraftRef.current !== own) {
 					// Superseded: release the object URLs we just created.
 					files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
 					return;
@@ -515,7 +726,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 				setAttachments(files);
 				// Count them as already stored so autosave doesn't immediately
 				// re-upload the bytes it just downloaded.
-				savedAttachmentsRef.current = attachmentsSignature(files);
+				own.attachments = attachmentsSignature(files);
 				if (failed.length > 0) {
 					setError(
 						`Could not attach ${failed.join(", ")}. Send without ${
@@ -525,7 +736,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 				}
 			})
 			.finally(() => {
-				if (lastInitializedOptionsRef.current === target) {
+				if (currentDraftRef.current === own) {
 					setIsLoadingAttachments(false);
 				}
 			});
@@ -570,47 +781,55 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	 * Shared by the explicit Save button and autosave, so the two cannot drift on
 	 * which draft row they target.
 	 */
-	const persistDraftNow = useCallback(async () => {
-		if (!mailboxId) return;
+	const persistDraftNow = useCallback(async function persistDraftNow(own: ComposeDraft, files: AttachmentFile[] | null): Promise<void> {
+		if (!own.mailboxId) return;
 
 		// Only ship files when the set actually changed. Encoding is the expensive
-		// part of a save, and autosave runs on a timer.
-		const signature = attachmentsSignature(attachments);
-		const attachmentsChanged = signature !== savedAttachmentsRef.current;
+		// part of a save, and autosave runs on a timer. Null: they were still being
+		// fetched when these words were typed, so the stored ones stay as they are.
+		const signature = files ? attachmentsSignature(files) : "";
+		const attachmentsChanged = !!files && (own.needsFiles || signature !== own.attachments);
 
+		const replaces = own.id;
 		const result = await saveDraftMutation.mutateAsync({
-			mailboxId,
+			mailboxId: own.mailboxId,
 			draft: {
 				to,
 				cc: cc || undefined,
 				bcc: bcc || undefined,
 				subject,
 				body: composeFullBody(body, quote),
-				in_reply_to:
-					composeOptions.originalEmail?.id ||
-					composeOptions.draftEmail?.in_reply_to ||
-					undefined,
-				thread_id:
-					composeOptions.originalEmail?.thread_id ||
-					composeOptions.draftEmail?.thread_id ||
-					undefined,
-				draft_id: draftIdRef.current,
+				in_reply_to: own.inReplyTo,
+				thread_id: own.threadId,
+				draft_id: replaces,
 				...(attachmentsChanged
 					? {
 							replace_attachments: true,
-							attachments: await prepareAttachmentsForApi(attachments),
+							attachments: await prepareAttachmentsForApi(files ?? []),
 						}
 					: {}),
 			},
 		});
 
-		if (result?.id) draftIdRef.current = result.id;
-		savedSnapshotRef.current = JSON.stringify([to, cc, bcc, subject, body, quote?.html ?? ""]);
-		if (attachmentsChanged) savedAttachmentsRef.current = signature;
-		setLastSavedAt(new Date());
+		if (result?.id) {
+			own.id = result.id;
+			// The saves queued before this row had a name are its saves too.
+			if (result.id !== replaces) draftSaving(result.id, own.saves);
+			own.written.add(result.id);
+			own.version = draftWritten(result.id);
+			if (result.date) own.dates.push(result.date);
+		}
+		own.snapshot = JSON.stringify([to, cc, bcc, subject, body, quote?.html ?? ""]);
+		if (attachmentsChanged) own.attachments = signature;
+		if (files) own.needsFiles = false;
+		if (currentDraftRef.current === own) setLastSavedAt(new Date());
+		// The row was gone, so this is a new one, and it has no files yet.
+		// So does a forward closed before its files had come.
+		if (!attachmentsChanged && result?.id && result.id !== replaces && (files ? replaces && files.length > 0 : true)) own.needsFiles = true;
+		// After the words, which are safe now. When the files can't be had this
+		// fails, and says so; tried again, it is only them that are missing.
+		if (own.needsFiles && !own.gone) await persistDraftNow(own, files ?? (await storedFiles(own)));
 	}, [
-		attachments,
-		mailboxId,
 		saveDraftMutation,
 		to,
 		cc,
@@ -618,10 +837,6 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		subject,
 		body,
 		quote,
-		composeOptions.originalEmail?.id,
-		composeOptions.originalEmail?.thread_id,
-		composeOptions.draftEmail?.in_reply_to,
-		composeOptions.draftEmail?.thread_id,
 	]);
 
 	/**
@@ -630,16 +845,76 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	 * autosave is still in flight) would create a second row. Queued behind the
 	 * first, it reads the id that save produced and updates the same row.
 	 */
-	const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 	const persistDraft = useCallback(() => {
-		const run = saveQueueRef.current.catch(() => {}).then(() => persistDraftNow());
-		saveQueueRef.current = run.catch(() => {});
+		const own = draft;
+		own.saving++;
+		const run = own.saves
+			.then(() => {
+				const write = async () => {
+					if (own.gone) return;
+					keepNewerWords(own);
+					return persistDraftNow(own, isLoadingAttachments ? null : attachments);
+				};
+				return own.id ? inTurn(own.id, write) : write();
+			})
+			.finally(() => {
+				own.saving--;
+			});
+		own.saves = run.then(
+			() => true,
+			() => false,
+		);
+		if (own.id) draftSaving(own.id, own.saves);
 		return run;
-	}, [persistDraftNow]);
+	}, [persistDraftNow, draft, attachments, isLoadingAttachments]);
+
+	/** Wait for the saves under way, one that joins meanwhile (save on close) included. */
+	const settleSaves = async (own: ComposeDraft) => {
+		const until = Date.now() + SAVE_SETTLE_MS;
+		let last: Promise<unknown>;
+		do {
+			last = own.saves;
+			await saveSettled(last, until - Date.now());
+		} while (last !== own.saves && Date.now() < until);
+	};
+
+	/**
+	 * The rows there are now. `replaced`: the one the server was told to remove.
+	 * A repeat of an unanswered send names the draft of its first try, so a row
+	 * the message got since is still there, and counts as late.
+	 */
+	const rowsBefore = (own: ComposeDraft) => {
+		const rows = new Set<string | undefined>(own.written);
+		const current = own.id;
+		return (replaced: string | undefined) => {
+			if (current !== replaced) rows.delete(current);
+			return rows.add(replaced);
+		};
+	};
+
+	/**
+	 * The message is gone, but a save that outlived the wait, or ran because the
+	 * composer closed meanwhile, may still write a draft of it. Move what it
+	 * writes to Trash when its answer arrives. `before`: the rows there were
+	 * when the message left. Works after the composer has closed.
+	 */
+	const dropLateDrafts = (own: ComposeDraft, before: ReadonlySet<string | undefined>) => {
+		if (!own.mailboxId) return;
+		const from = own.mailboxId;
+		void own.saves
+			.then(() =>
+				Promise.all(
+					[...own.written].filter((id) => !before.has(id)).map((id) => deleteEmailMutation.mutateAsync({ mailboxId: from, id })),
+				),
+			)
+			.catch(() => showToast({ kind: "error", message: "A copy of that message may still be in Drafts." }));
+	};
 
 	const handleSaveDraft = async () => {
-		if (!mailboxId || isSending) return;
-		setIsSavingDraft(true);
+		// The files of the draft are still arriving: saved now, the set is incomplete.
+		if (!mailboxId || isSending || isLoadingAttachments) return;
+		const own = draft;
+		setSavingDraft(own);
 		setError(null);
 		try {
 			await persistDraft();
@@ -647,10 +922,10 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		} catch (err: unknown) {
 			const message =
 				(err instanceof Error ? err.message : null) || "Failed to save draft.";
-			setError(message);
+			if (onScreen(own)) setError(message);
 			showToast({ kind: "error", message });
 		} finally {
-			setIsSavingDraft(false);
+			setSavingDraft((current) => (current === own ? null : current));
 		}
 	};
 
@@ -664,16 +939,16 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	 */
 	useEffect(() => {
 		if (!mailboxId || isSending || isSavingDraft) return;
-		if (dispatchedRef.current) return;
+		const own = draft;
+		if (own.dispatched) return;
 
 		// Don't autosave over a draft whose own attachments are still arriving —
 		// the set is momentarily empty, and saving now would delete them.
 		if (isLoadingAttachments) return;
 
 		const snapshot = JSON.stringify([to, cc, bcc, subject, body, quote?.html ?? ""]);
-		const attachmentsChanged =
-			attachmentsSignature(attachments) !== savedAttachmentsRef.current;
-		if (snapshot === savedSnapshotRef.current && !attachmentsChanged) return;
+		const attachmentsChanged = own.needsFiles || attachmentsSignature(attachments) !== own.attachments;
+		if (snapshot === own.snapshot && !attachmentsChanged) return;
 
 		// Nothing worth keeping yet: no recipient, no subject, no prose. An
 		// attachment on its own counts — someone who dragged a file in and has not
@@ -706,6 +981,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		isSending,
 		isSavingDraft,
 		persistDraft,
+		draft,
 	]);
 
 	/**
@@ -717,15 +993,15 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	 * kept in a ref so the unmount cleanup sees it; the save itself outlives the
 	 * component because the mutation runs in the query client.
 	 */
-	const flushOnCloseRef = useRef<() => void>(() => {});
-	flushOnCloseRef.current = () => {
-		if (!mailboxId) return;
+	flushDraftRef.current = () => {
+		const own = draft;
+		if (!own.mailboxId) return;
 		const flush = shouldFlushDraftOnClose({
-			dispatched: dispatchedRef.current,
-			loadingAttachments: isLoadingAttachments,
+			dispatched: own.dispatched,
 			snapshot: JSON.stringify([to, cc, bcc, subject, body, quote?.html ?? ""]),
-			savedSnapshot: savedSnapshotRef.current,
-			attachmentsChanged: attachmentsSignature(attachments) !== savedAttachmentsRef.current,
+			savedSnapshot: own.snapshot,
+			// Files its row still lacks count too: that save failed, or this one brings them.
+			attachmentsChanged: own.needsFiles || attachmentsSignature(attachments) !== own.attachments,
 			hasContent:
 				to.trim() !== "" ||
 				subject.trim() !== "" ||
@@ -733,13 +1009,33 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 				attachments.length > 0,
 		});
 		if (!flush) return;
-		dispatchedRef.current = true;
-		void persistDraft().then(
-			() => showToast({ kind: "success", message: "Draft saved" }),
-			() => showToast({ kind: "error", message: "Could not save the draft. It may be incomplete in Drafts." }),
-		);
+		if (own.submitting) {
+			own.rescue = persistDraft;
+			return;
+		}
+		own.dispatched = true;
+		// The words are in this save and nowhere else, so a failure can be tried again.
+		const save = (): Promise<unknown> =>
+			persistDraft().then(
+				() => own.gone || showToast({ kind: "success", message: "Draft saved" }),
+				() =>
+					own.gone ||
+					showToast({
+						kind: "error",
+						message: "Could not save the draft. It may be incomplete in Drafts.",
+						durationMs: 0,
+						action: {
+							label: "Try again",
+							onClick: (dismiss) => {
+								dismiss();
+								void save();
+							},
+						},
+					}),
+			);
+		void save();
 	};
-	useEffect(() => () => flushOnCloseRef.current(), []);
+	useEffect(() => () => flushDraftRef.current(), []);
 
 	/**
 	 * Validate the form and assemble the outbound payload.
@@ -818,7 +1114,9 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		// Images the quoted original shows inline (`cid:` parts) travel as inline
 		// parts with their Content-IDs, so they render in place for the recipient
 		// instead of breaking. The composer never lists them as files.
-		const inlineParts = await inlinePartsFor(fullBody);
+		const inlineParts =
+			draft.unanswered && draft.inlineParts?.html === fullBody ? draft.inlineParts.parts : await inlinePartsFor(fullBody);
+		draft.inlineParts = { html: fullBody, parts: inlineParts };
 		const files = withoutInlineDuplicates(staged, inlineParts);
 		const apiAttachments =
 			files.length + inlineParts.length > 0 ? [...files, ...inlineParts] : undefined;
@@ -866,6 +1164,57 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		});
 	};
 
+	/** Report a send that failed. The message may no longer be on screen: then say where it is. */
+	const sendFailed = (
+		own: ComposeDraft,
+		error: unknown,
+		fallback: string,
+		// The same message pressed again is the same request (see SendAttempts), so
+		// that is safe, and tells what became of this one.
+		noAnswer = "The app got no answer, so it is not known whether the message was sent. Press Send again: it goes out only once.",
+	) => {
+		const answer = error instanceof ApiError ? error : null;
+		const message =
+			answer?.body.code === "idempotency_request_in_progress"
+				? "The first try is still being worked on. Wait a moment before you press Send again."
+				: (error instanceof Error ? error.message : null) || fallback;
+		if (own.requested && !(answer && answer.status < 500)) own.unanswered = true;
+		if (onScreen(own)) {
+			const said = own.unanswered && !answer ? noAnswer : message;
+			setError(said);
+			showToast({ kind: "error", message: said });
+			return;
+		}
+		// Only an answer says that it was not sent. A timeout, a dropped connection
+		// or a server error may come after the message was accepted.
+		const notSent = !own.unanswered;
+		const said = notSent
+			? `${message} The message was not sent.`
+			: `${message} It is not known whether the message was sent. Look in Sent before you send it again.`;
+		const id = `send-failed:${crypto.randomUUID()}`;
+		// The window is gone, so this is the only place that says it: it stays until closed.
+		const report = (rest: string, action?: ToastAction) =>
+			showToast({ id, kind: "error", message: rest ? `${said} ${rest}` : said, durationMs: 0, action });
+		const stored = () => report(notSent && own.id ? "It is in Drafts." : "");
+
+		const { rescue } = own;
+		if (!rescue) {
+			stored();
+			if (own.saving) void own.saves.then(stored);
+			return;
+		}
+		const save = () => {
+			report("Saving it to Drafts…");
+			void rescue().then(stored, () =>
+				report("Its last changes could not be saved.", {
+					label: "Try again",
+					onClick: () => save(),
+				}),
+			);
+		};
+		save();
+	};
+
 	/**
 	 * Queue the message instead of sending it now.
 	 *
@@ -878,7 +1227,6 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		onClose: () => void,
 		overrides?: RecipientOverrides,
 	) => {
-		if (isSending) return;
 		setError(null);
 		if (!mailboxId) {
 			setError("No mailbox selected.");
@@ -889,7 +1237,9 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			return;
 		}
 
-		setIsSending(true);
+		const own = beginSending();
+		if (!own) return;
+		let row = own.id;
 		try {
 			const outgoing = await buildOutgoing(overrides);
 			if (!outgoing) return;
@@ -925,39 +1275,47 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			// owns: a composer opened as a new message or a reply has no `draftEmail`,
 			// yet autosave may well have created a draft for it, and that row would
 			// otherwise linger in the thread as a duplicate of what we just queued.
-			const draftId = draftIdRef.current ?? composeOptions.draftEmail?.id;
+			await settleSaves(own);
+			const draftId = own.id;
+			row = draftId;
+			if (row && !startSending(row, own)) throw new Error("This message is already being sent.");
+			const before = rowsBefore(own);
 
-			await scheduleEmailMutation.mutateAsync({
-				mailboxId,
-				email: {
-					...outgoing,
-					...(isReply || isForward
-						? {
-								reply_to_email_id: originalId,
-								threaded_mode: isForward ? "forward" : "reply",
-							}
-						: {}),
-					...(draftId ? { supersedes_draft_id: draftId } : {}),
-					send_at: sendAt.toISOString(),
-				},
-			});
+			const threading =
+				isReply || isForward ? { reply_to_email_id: originalId, threaded_mode: isForward ? "forward" : "reply" } : {};
+			const send_at = sendAt.toISOString();
+			// As in useSendWithUndo: pressed again without an answer, it is the same request.
+			const { key, request } = scheduleAttempts.begin(own, JSON.stringify([mailboxId, outgoing, threading, send_at]), () => ({
+				...outgoing,
+				...threading,
+				...(draftId ? { supersedes_draft_id: draftId } : {}),
+				send_at,
+			}));
+			own.requested = true;
+			let notice: ReturnType<typeof repeatedSendNotice> = null;
+			try {
+				const result = await scheduleEmailMutation.mutateAsync({ mailboxId, email: request, idempotencyKey: key });
+				scheduleAttempts.end(own, key);
+				if (result.replayed) {
+					notice = repeatedSendNotice(await (api.getEmail(mailboxId, result.id) as Promise<Email>).catch(() => null));
+				}
+			} catch (error) {
+				scheduleAttempts.end(own, key, error);
+				throw error;
+			}
 
-			dispatchedRef.current = true;
-			draftIdRef.current = undefined;
+			own.dispatched = true;
+			own.gone = true;
+			own.id = undefined;
+			dropLateDrafts(own, before(request.supersedes_draft_id));
 
 			releaseAttachmentPreviews();
-			showToast({
-				kind: "success",
-				message: `Scheduled for ${formatComposeDate(sendAt.toISOString())}`,
-			});
-			onClose();
+			showToast(notice ?? { kind: "success", message: `Scheduled for ${formatComposeDate(sendAt.toISOString())}` });
+			closeSent(own, row, onClose);
 		} catch (err: unknown) {
-			const message =
-				(err instanceof Error ? err.message : null) || "Failed to schedule email.";
-			setError(message);
-			showToast({ kind: "error", message });
+			sendFailed(own, err, "Failed to schedule email.", "The app got no answer, so it is not known whether the message was scheduled. Look in Scheduled before you send it.");
 		} finally {
-			setIsSending(false);
+			endSending(own);
 		}
 	};
 
@@ -972,10 +1330,12 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 		onClose: () => void,
 		overrides?: RecipientOverrides,
 	) => {
-		e?.preventDefault(); if (isSending) return; setError(null);
+		e?.preventDefault(); if (draft.submitting) return; setError(null);
 		if (!currentMailbox || !mailboxId) { setError("No mailbox selected."); return; }
 
-		setIsSending(true);
+		const own = beginSending();
+		if (!own) return;
+		let row = own.id;
 
 		try {
 			// Validation lives in buildOutgoing so the immediate and scheduled paths
@@ -986,7 +1346,11 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			// Autosave's row wins over the one we were opened with — see the note
 			// in handleSchedule. Without this an autosaved reply-draft survives
 			// the send and shows up alongside the sent copy in the thread.
-			const draftId = draftIdRef.current ?? composeOptions.draftEmail?.id;
+			await settleSaves(own);
+			const draftId = own.id;
+			row = draftId;
+			if (row && !startSending(row, own)) throw new Error("This message is already being sent.");
+			const before = rowsBefore(own);
 			const mode = composeOptions.mode;
 			// Either form of reference is fine here: the server resolves a row id or a
 			// Message-ID (see `getEmailByRef`), and a draft demoted back into Drafts by
@@ -1003,8 +1367,10 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			// `deletePermanently`, which a grant allowed to send need not hold, and it
 			// could fail *after* the message had been queued — leaving the composer
 			// reporting a failed send for a message that was on its way.
-			await sendWithUndo({
+			own.requested = true;
+			const { replaced } = await sendWithUndo({
 				mailboxId,
+				draft: own,
 				email: emailData,
 				...(isReply || isForward
 					? {
@@ -1015,18 +1381,18 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 				...(draftId ? { supersedesDraftId: draftId } : {}),
 			});
 
-			dispatchedRef.current = true;
+			own.dispatched = true;
+			own.gone = true;
 			// Cleared so autosave cannot write the row back after the send.
-			draftIdRef.current = undefined;
+			own.id = undefined;
+			dropLateDrafts(own, before(replaced));
 
 			releaseAttachmentPreviews();
-			onClose();
+			closeSent(own, row, onClose);
 		} catch (err: unknown) { 
-			const message = (err instanceof Error ? err.message : null) || "Failed to send email."; 
-			setError(message); 
-			showToast({ kind: "error", message }); 
+			sendFailed(own, err, "Failed to send email.");
 		}
-		finally { setIsSending(false); }
+		finally { endSending(own); }
 	};
 
 	/**
@@ -1055,17 +1421,28 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	 * sitting in Drafts — the one thing the button promises not to do.
 	 */
 	const handleDiscard = async (onClose: () => void) => {
-		if (isSending) return;
+		const own = draft;
+		// Send and Discard exclude each other: the first one pressed wins.
+		if (own.submitting) return;
+		own.submitting = true;
+		// Latch before closing: that changes the fields, and autosave must not
+		// re-create what we are removing.
+		own.dispatched = true;
+		own.gone = true;
+		releaseAttachmentPreviews();
+		onClose();
 
-		const draftId = draftIdRef.current ?? composeOptions.draftEmail?.id;
-		// Latch first: closing changes the fields, and autosave must not race the
-		// delete and re-create what we are removing.
-		dispatchedRef.current = true;
-		draftIdRef.current = undefined;
-
-		if (draftId && mailboxId) {
+		// The rest goes on after the composer has closed. A save already on its
+		// way is waited for, so the row it writes is the one removed.
+		await settleSaves(own);
+		const draftId = own.id;
+		const before = new Set([...own.written, draftId]);
+		own.id = undefined;
+		// On its way out from another window: the server removes it with that send,
+		// and if that fails it is the only copy of the message.
+		if (draftId && own.mailboxId && !isSendingDraft(draftId, own)) {
 			try {
-				await deleteEmailMutation.mutateAsync({ mailboxId, id: draftId });
+				await deleteEmailMutation.mutateAsync({ mailboxId: own.mailboxId, id: draftId });
 				showToast({ kind: "success", message: "Draft moved to Trash" });
 			} catch (err: unknown) {
 				showToast({
@@ -1076,9 +1453,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 				});
 			}
 		}
-
-		releaseAttachmentPreviews();
-		onClose();
+		dropLateDrafts(own, before);
 	};
 
 	/**
@@ -1088,12 +1463,13 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	 * and autosave stays quiet.
 	 */
 	const adoptEditorBody = useCallback((source: string, normalized: string) => {
-		const saved = savedSnapshotRef.current;
+		const own = currentDraftRef.current;
+		const saved = own.snapshot;
 		if (saved) {
 			const snapshot = JSON.parse(saved) as string[];
 			if (snapshot[4] === source) {
 				snapshot[4] = normalized;
-				savedSnapshotRef.current = JSON.stringify(snapshot);
+				own.snapshot = JSON.stringify(snapshot);
 			}
 		}
 		setBody((current) => (current === source ? normalized : current));

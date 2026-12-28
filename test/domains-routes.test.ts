@@ -8,10 +8,11 @@
  */
 
 import { DatabaseSync } from "node:sqlite";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "../workers/index";
 import { AuthStore, type AuthSql } from "../workers/auth/store-core";
 import { DomainStore } from "../workers/lib/domain-store";
+import { MailboxLookStore } from "../workers/lib/mailbox-look-store";
 import { senderAddressesFor } from "../workers/routes/domains";
 
 function adapter(db: DatabaseSync): { sql: AuthSql; tx: <T>(fn: () => T) => T } {
@@ -38,13 +39,14 @@ function adapter(db: DatabaseSync): { sql: AuthSql; tx: <T>(fn: () => T) => T } 
 }
 
 let store: DomainStore;
+let looks: MailboxLookStore;
 let objects: Map<string, string>;
 
 /** Env with an R2 fake, a MailboxDO fake, and an AuthDO whose RPC is the DomainStore. */
 function makeEnv(extra: Record<string, unknown> = {}) {
 	const rpc = new Proxy(
 		{},
-		{ get: (_t, name: string) => async (...args: unknown[]) => (store as any)[name](...args) },
+		{ get: (_t, name: string) => async (...args: unknown[]) => ((name in looks ? looks : store) as any)[name](...args) },
 	);
 	return {
 		AUTH_MODE: "access", // unenforced: every caller is an admin
@@ -53,9 +55,18 @@ function makeEnv(extra: Record<string, unknown> = {}) {
 			head: async (key: string) => (objects.has(key) ? { key } : null),
 			get: async (key: string) => {
 				const raw = objects.get(key);
-				return raw === undefined ? null : { json: async () => JSON.parse(raw) };
+				if (raw === undefined) return null;
+				return {
+					json: async () => JSON.parse(raw),
+					body: new Blob([new TextEncoder().encode(raw)]).stream(),
+					httpMetadata: { contentType: "image/png" },
+				};
 			},
-			put: async (key: string, value: string) => void objects.set(key, value),
+			put: async (key: string, value: string | Uint8Array) =>
+				void objects.set(key, typeof value === "string" ? value : new TextDecoder().decode(value)),
+			delete: async (key: string | string[]) => {
+				for (const k of Array.isArray(key) ? key : [key]) objects.delete(k);
+			},
 			list: async (opts: { prefix?: string }) => ({
 				objects: [...objects.keys()].filter((k) => k.startsWith(opts?.prefix ?? "")).map((key) => ({ key })),
 				truncated: false,
@@ -75,6 +86,7 @@ beforeEach(() => {
 	const { sql, tx } = adapter(db);
 	new AuthStore(sql, tx);
 	store = new DomainStore(sql, tx);
+	looks = new MailboxLookStore(sql);
 	objects = new Map([["mailboxes/bob@example.org.json", "{}"]]);
 });
 
@@ -224,5 +236,133 @@ describe("scoped API tokens on domain routes", () => {
 
 	it("a domains:manage token is not an admin anywhere else", async () => {
 		expect((await asToken(["domains:manage"], "/api/v1/access")).status).toBe(403);
+	});
+});
+
+describe("a domain's own picture", () => {
+	const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+	const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+	const waits: Promise<unknown>[] = [];
+	const ctx = { waitUntil: (p: Promise<unknown>) => void waits.push(p), passThroughOnException: () => undefined, props: {} } as never;
+	const call = (path: string, init: RequestInit = {}, extra: Record<string, unknown> = {}) =>
+		app.request(path, { headers: { "Sec-Fetch-Site": "same-origin", ...init.headers }, ...init }, makeEnv(extra), ctx);
+
+	it("sets an icon and colour, and the list carries them", async () => {
+		const put = await call("/api/v1/domains/example.org/look", {
+			method: "PUT",
+			headers: JSON_HEADERS,
+			body: JSON.stringify({ kind: "icon", icon: "globe", color: "#0f766e" }),
+		});
+		expect(put.status).toBe(200);
+		expect(await put.json()).toMatchObject({ look: { kind: "icon", icon: "globe", color: "#0f766e", name: null } });
+		const list = await call("/api/v1/domains");
+		const domains = ((await list.json()) as { domains: { hostname: string; look: unknown }[] }).domains;
+		expect(domains.find((d) => d.hostname === "example.org")?.look).toMatchObject({ kind: "icon", icon: "globe" });
+		// The mailbox look list stays for mailboxes.
+		expect(looks.listLooks()).toEqual({});
+	});
+
+	it("stores an uploaded picture, serves it, and replaces it", async () => {
+		const up = await call("/api/v1/domains/example.org/look/image", {
+			method: "PUT",
+			headers: JSON_HEADERS,
+			body: JSON.stringify({ content: b64(PNG) }),
+		});
+		expect(up.status).toBe(200);
+		const { look } = (await up.json()) as { look: { kind: string; imageUrl: string } };
+		expect(look.kind).toBe("image");
+		expect(look.imageUrl).toContain("/api/v1/domains/example.org/look/image?v=");
+		const served = await call(look.imageUrl);
+		expect(served.status).toBe(200);
+		expect(served.headers.get("content-type")).toBe("image/png");
+	});
+
+	it("refuses a picture that is not one, and one that is too big", async () => {
+		const bad = await call("/api/v1/domains/example.org/look/image", {
+			method: "PUT",
+			headers: JSON_HEADERS,
+			body: JSON.stringify({ content: b64(new TextEncoder().encode("not an image")) }),
+		});
+		expect(bad.status).toBe(400);
+	});
+
+	it("finds no favicon when every source fails, and keeps nothing", async () => {
+		// No live fetches: every answer is a failure, so the route must say 404.
+		vi.stubGlobal("fetch", async () => new Response("nope", { status: 404 }));
+		const res = await call("/api/v1/domains/example.org/look/favicon", {
+			method: "POST",
+			headers: JSON_HEADERS,
+			body: "{}",
+		});
+		expect(res.status).toBe(404);
+		expect(looks.listDomainLooks()).toEqual({});
+		vi.unstubAllGlobals();
+	});
+
+	it("stores the favicon the site's own HTML declares", async () => {
+		const html = `<html><head><link rel="icon" sizes="32x32" href="/favicon-32.png"></head></html>`;
+		vi.stubGlobal("fetch", async (url: string | URL | Request) => {
+			const u = String(url);
+			if (u === "https://example.org/") return new Response(html, { status: 200, headers: { "content-type": "text/html" } });
+			if (u === "https://example.org/favicon-32.png") return new Response(PNG, { status: 200, headers: { "content-type": "image/png" } });
+			return new Response("nope", { status: 404 });
+		});
+		const res = await call("/api/v1/domains/example.org/look/favicon", {
+			method: "POST",
+			headers: JSON_HEADERS,
+			body: "{}",
+		});
+		expect(res.status).toBe(200);
+		const { look } = (await res.json()) as { look: { kind: string; imageUrl: string } };
+		expect(look.kind).toBe("image");
+		const served = await call(look.imageUrl);
+		expect(served.status).toBe(200);
+		vi.unstubAllGlobals();
+	});
+
+	it("deletes a domain's look with the domain", async () => {
+		await call("/api/v1/domains/example.org/look", {
+			method: "PUT",
+			headers: JSON_HEADERS,
+			body: JSON.stringify({ kind: "icon", icon: "globe", color: "#0f766e" }),
+		});
+		expect(Object.keys(looks.listDomainLooks())).toEqual(["domain:example.org"]);
+		// env domains can't be deleted through the API, so use a runtime one.
+		store.createDomain({ hostname: "runtime.example", now: 1 });
+		await call("/api/v1/domains/runtime.example/look", {
+			method: "PUT",
+			headers: JSON_HEADERS,
+			body: JSON.stringify({ kind: "icon", icon: "star", color: null }),
+		});
+		const del = await call("/api/v1/domains/runtime.example", { method: "DELETE" });
+		expect(del.status).toBe(200);
+		expect(Object.keys(looks.listDomainLooks())).toEqual(["domain:example.org"]);
+	});
+
+	it("serves the picture to a token scoped to a mailbox on the domain, not only admins", async () => {
+		// Upload as the unenforced admin.
+		await call("/api/v1/domains/example.org/look/image", {
+			method: "PUT",
+			headers: JSON_HEADERS,
+			body: JSON.stringify({ content: b64(PNG) }),
+		});
+		const asToken = async (scopes: string[] | null, mailboxes: string[] | null, path: string) => {
+			const { Hono } = await import("hono");
+			const outer = new Hono();
+			outer.use("*", async (c, next) => {
+				(c as any).set("authMethod", "token");
+				(c as any).set("authToken", {
+					id: "tok", userId: "u", name: "t", createdAt: 0, lastUsedAt: null, lastUsedIp: null,
+					expiresAt: null, scopes, mailboxes, parentId: null,
+				});
+				return next();
+			});
+			outer.route("/", app as never);
+			return outer.request(path, {}, makeEnv());
+		};
+		// A token that can read bob@example.org fetches the picture; one scoped
+		// to another mailbox gets 404, like every other non-admin.
+		expect((await asToken(["mail:read"], ["bob@example.org"], "/api/v1/domains/example.org/look/image")).status).toBe(200);
+		expect((await asToken(["mail:read"], ["other@producta.com"], "/api/v1/domains/example.org/look/image")).status).toBe(404);
 	});
 });

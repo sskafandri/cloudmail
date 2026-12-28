@@ -42,8 +42,7 @@ import {
 	validateOutgoingMessage,
 	type SendableMessage,
 } from "../../shared/send-validation";
-import { describeSendError } from "../../shared/send-errors";
-import { isUnconfirmedProviderError } from "./provider-send";
+import { describeFailedSend, mayHaveBeenSent } from "./provider-send";
 import { validateForSender, type TransportSendResult } from "./mail-transport";
 
 // ── DO Stub ────────────────────────────────────────────────────────
@@ -210,11 +209,10 @@ export function assertMessageWithinSizeLimit(message: {
 /**
  * Generate an internal UUID and a proper RFC 2822 Message-ID.
  */
-export function generateMessageId(fromDomain: string): {
+export function generateMessageId(fromDomain: string, messageId: string = crypto.randomUUID()): {
 	messageId: string;
 	outgoingMessageId: string;
 } {
-	const messageId = crypto.randomUUID();
 	const outgoingMessageId = `${messageId}@${fromDomain}`;
 	return { messageId, outgoingMessageId };
 }
@@ -349,6 +347,8 @@ export interface DeliveryOutcomeInput {
 	error?: string;
 	/** The provider may have sent it; see features.DeliveryOutcome. */
 	unconfirmed?: boolean;
+	/** False: don't ask a person about it; see features.DeliveryOutcome. */
+	ask?: boolean;
 }
 
 export interface DeliveryRecorder {
@@ -376,16 +376,18 @@ export interface DeliveryRecorder {
 export async function recordDelivery(
 	stub: DeliveryRecorder,
 	emailId: string,
-	outcome: DeliveryOutcomeInput | { thrown: unknown } | { sent: TransportSendResult },
+	outcome: DeliveryOutcomeInput | { thrown: unknown; ask?: boolean } | { sent: TransportSendResult },
 ): Promise<void> {
 	let resolved: DeliveryOutcomeInput;
 	if ("thrown" in outcome) {
 		// Stored as "<friendly sentence> (<E_CODE>)" so the reading pane says
 		// something actionable and the code survives for support and agents.
-		// An unconfirmed SES/Resend failure stays in flight, never `failed`.
+		// A send that may have gone out (the provider was called and gave no
+		// clear answer) stays in flight, never `failed`: "failed" invites a
+		// second send. The same test the scheduled path uses.
 		resolved = {
-			error: describeSendError(outcome.thrown),
-			...(isUnconfirmedProviderError(outcome.thrown) ? { unconfirmed: true } : {}),
+			error: describeFailedSend(outcome.thrown),
+			...(mayHaveBeenSent(outcome.thrown) ? { unconfirmed: true, ...(outcome.ask === false ? { ask: false } : {}) } : {}),
 		};
 	} else if ("sent" in outcome) {
 		resolved = {
